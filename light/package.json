@@ -1,0 +1,1 @@
+{"name":"wvr-backend-leve","private":true,"type":"module","dependencies":{"baileys":"7.1.1","better-sqlite3":"12.11.1","pino":"9.6.0"}}

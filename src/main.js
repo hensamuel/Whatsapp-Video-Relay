@@ -1,0 +1,51 @@
+import http from 'node:http';
+import path from 'node:path';
+import os from 'node:os';
+import {fileURLToPath} from 'node:url';
+import {mkdir,readFile,mkdtemp,rm} from 'node:fs/promises';
+import {randomBytes} from 'node:crypto';
+import {openStore,links} from './core.js';
+import {listGroups,groupName} from './groups.js';
+import {download} from './download.js';
+import {createChromium} from './chromium.js';
+import {createBaileys} from './baileys.js';
+import QRCode from 'qrcode';
+
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const data=path.resolve(process.env.HVR_DATA||path.join(process.env.XDG_DATA_HOME||path.join(os.homedir(),'.local/share'),'hs-video-relay'));
+process.umask(0o077);await mkdir(data,{recursive:true,mode:0o700});await mkdir(path.join(data,'tmp'),{recursive:true});
+const store=openStore(path.join(data,'relay.sqlite'));
+const backend=process.env.HVR_BACKEND||'chromium';
+if(!['chromium','baileys'].includes(backend))throw Error('HVR_BACKEND inválido');
+
+
+const python=process.env.HVR_PYTHON||path.join(root,'.venv/bin/python');
+const port=Number(process.env.HVR_PORT||8765);const origin=`http://127.0.0.1:${port}`;const token=randomBytes(32).toString('hex');
+let state='Iniciando',qr='',ready=false,busy=false,scanning=false,scanOK=false,lastScan=0,lastError='',client,stopping=false,serial=Promise.resolve();
+const log=(s)=>console.log(new Date().toISOString(),s);const safe=e=>String(e?.message||e).replace(/https?:\/\/\S+/g,'[URL]').slice(0,700);
+const ordered=fn=>{const p=serial.then(fn);serial=p.catch(e=>{lastError=safe(e);log(lastError)});return p;};
+async function inspectReply(m,chat){if(!m.fromMe||!m.hasQuotedMsg||!(m.type==='video'||(m.type==='document'&&String(m._data?.mimetype||'').startsWith('video/'))))return;const q=await m.getQuotedMessage();if(!q?.id?._serialized)throw Error('Não foi possível verificar uma resposta de vídeo');store.answered(chat,q.id._serialized,m.id._serialized);}
+function ingest(m,chat){store.ingest(chat,{id:m.id?._serialized,fromMe:m.fromMe,body:m.body,ts:m.timestamp,review:m.review});}
+async function scan(group,limit){if(!ready||!group)throw Error('Conecte o WhatsApp e selecione um grupo');scanning=true;scanOK=false;try{const chat=await client.getChatById(group);if(!chat?.isGroup)throw Error('Grupo não encontrado');const messages=await chat.fetchMessages({limit});for(const m of messages)await inspectReply(m,group);for(const m of messages)ingest(m,group);if(!ready||store.settings().group!==group)throw Error('Conexão ou grupo mudou durante a verificação');lastScan=Date.now();scanOK=true;lastError='';return messages.length;}finally{scanning=false;}}
+async function connect(){try{
+  const events={
+    qr:s=>{state='Aguardando vinculação';QRCode.toDataURL(s,{margin:2,width:260}).then(v=>{if(!ready&&state==='Aguardando vinculação')qr=v;}).catch(e=>lastError=safe(e));},
+    authenticated:()=>{state='Autenticado; sincronizando';qr='';},
+    ready:()=>{ready=true;qr='';state='Conectado';scanOK=false;lastScan=0;log(state);wake();},
+    failure:m=>{ready=false;scanOK=false;state='Falha de conexão/autenticação';lastError=safe(m);},
+    disconnected:reason=>{ready=false;scanOK=false;qr='';state='Desconectado';lastError=safe(reason);},
+    invalidate:()=>{scanOK=false;},
+    messages:messages=>{const chat=store.settings().group;if(!chat)return;const relevant=messages.filter(m=>(m.fromMe?m.to:m.from)===chat);if(!relevant.length)return;
+      ordered(async()=>{if(store.settings().group!==chat)return;for(const m of relevant)await inspectReply(m,chat);for(const m of relevant)ingest(m,chat);}).then(wake,()=>{scanOK=false;});}
+  };
+  client=await (backend==='baileys'?createBaileys:createChromium)({data,store,events});await client.initialize();
+}catch(e){ready=false;state='Falha ao iniciar WhatsApp';lastError=safe(e);log(lastError);}}
+async function worker(){if(stopping||busy)return;if(!ready){schedule();return;}let s=store.settings();if(!s.group){schedule();return;}busy=true;let job,dir;try{if(!scanOK||Date.now()-lastScan>=s.interval*1000)await ordered(()=>scan(s.group,s.history));s=store.settings();if(!s.auto||!scanOK||!ready)return;job=store.next(s.group);if(!job)return;store.update(job.id,'downloading');dir=await mkdtemp(path.join(data,'tmp','job-'));const file=await download(job.url,dir,s,python);await ordered(async()=>{const current=store.settings();if(!ready||!current.auto||current.group!==job.chat){if(store.find(job.id)?.status==='downloading')store.update(job.id,'pending','Processamento pausado');return;}await scan(job.chat,current.history);if(store.find(job.id)?.status!=='downloading')return;const original=await client.getMessageById(job.id,job.chat);if(!original||original.fromMe||original.from!==job.chat)throw Error('Mensagem original não disponível para citação');const originalLinks=links(original.body);if(originalLinks.length!==1||originalLinks[0].url!==job.url)throw Error('Link original foi alterado; confira a mensagem');if(!store.settings().auto||!ready||stopping){store.update(job.id,'pending','Processamento pausado');return;}store.update(job.id,'sending');const sent=await client.sendVideo(job.chat,file,original);if(!sent?.id?._serialized)throw Error('Envio sem confirmação de identificador');store.update(job.id,'sent','',sent.id._serialized);});}catch(e){lastError=safe(e);if(job){const status=store.find(job.id)?.status;if(status==='sending')store.update(job.id,'uncertain',lastError);else if(status==='downloading')store.update(job.id,'failed',lastError);}else scanOK=false;log(lastError);}finally{if(dir)await rm(dir,{recursive:true,force:true}).catch(()=>{});busy=false;schedule();}}
+function json(res,code,value){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));}
+async function body(req){let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>16000)throw Error('Corpo grande demais');}return JSON.parse(raw||'{}');}
+const server=http.createServer(async(req,res)=>{try{if(req.headers.host!==`127.0.0.1:${port}`)return json(res,403,{error:'Host inválido'});const url=new URL(req.url,origin);const p=url.pathname;if(req.method==='GET'&&['/','/app.js','/style.css'].includes(p)){const f=p==='/'?'index.html':p.slice(1);res.writeHead(200,{'Content-Type':f.endsWith('.html')?'text/html; charset=utf-8':f.endsWith('.js')?'text/javascript; charset=utf-8':'text/css; charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'",'X-Content-Type-Options':'nosniff'});return res.end(await readFile(path.join(root,'public',f)));}if(req.method==='GET'&&p==='/api/state'){const settings=store.settings();return json(res,200,{token,backend,state,qr,ready,busy,scanning,scanOK,lastScan,lastError,settings,jobs:store.list(settings.group),counts:store.counts(settings.group)});}if(req.method==='GET'&&p==='/api/groups'){if(!ready)throw Error('WhatsApp não conectado');const chats=await client.getChats();return json(res,200,listGroups(chats,store.settings()));}if(req.method!=='POST')return json(res,404,{error:'Não encontrado'});if(req.headers.origin!==origin||req.headers['x-hvr-token']!==token||!req.headers['content-type']?.startsWith('application/json'))return json(res,403,{error:'Requisição não autorizada'});const b=await body(req);if(p==='/api/settings'){let s=store.settings(),patch={};if(typeof b.group==='string'&&b.group!==s.group){if(busy||scanning)throw Error('Aguarde o processamento atual terminar');if(!ready)throw Error('Conecte o WhatsApp');const c=await client.getChatById(b.group);if(busy||scanning)throw Error('Processamento começou; tente novamente');if(!c?.isGroup)throw Error('Selecione um grupo válido');patch={group:c.id._serialized,name:groupName(c,s),auto:false};scanOK=false;lastScan=0;}for(const k of ['cookies','auto'])if(typeof b[k]==='boolean'&&!(k==='auto'&&patch.group))patch[k]=b[k];for(const [k,min,max] of [['history',50,2000],['maxMB',5,50],['interval',30,600]])if(Number.isInteger(b[k])&&b[k]>=min&&b[k]<=max)patch[k]=b[k];if(patch.auto&&(!s.group||!ready||!scanOK))throw Error('Faça uma verificação do grupo antes de ativar');const saved=store.save(patch);wake();return json(res,200,saved);}if(p==='/api/scan'){if(busy||scanning)throw Error('Processamento em andamento');const s=store.settings();const count=await ordered(()=>scan(s.group,s.history));wake();return json(res,200,{count});}if(p==='/api/job'){const j=store.find(String(b.id));if(!j||j.chat!==store.settings().group)throw Error('Item não encontrado');if(!['pending','failed','uncertain','review','skipped'].includes(j.status))throw Error('Item não pode ser alterado agora');if(b.action==='approve'&&j.status==='review'&&j.error.startsWith('Histórico do modo leve')&&b.confirm===true)store.update(j.id,'pending');else if(b.action==='skip')store.update(j.id,'skipped');else if(b.action==='retry'&&['failed','skipped','uncertain'].includes(j.status)){if(j.status==='uncertain'&&b.confirm!==true)throw Error('Confirme após verificar a conversa');store.update(j.id,'pending');}else throw Error('Ação inválida');wake();return json(res,200,{ok:true});}return json(res,404,{error:'Não encontrado'});}catch(e){return json(res,400,{error:safe(e)});}});
+server.listen(port,'127.0.0.1',()=>{store.recover();if(store.settings().lastBackend!==backend)store.save({lastBackend:backend,auto:false});log(`Painel: ${origin}`);void connect();});server.on('error',e=>{console.error(safe(e));process.exit(1)});let tick;
+function wake(){if(stopping||busy)return;clearTimeout(tick);tick=setTimeout(()=>void worker(),0);}
+function schedule(){if(stopping)return;clearTimeout(tick);const s=store.settings();const remaining=Math.max(1000,s.interval*1000-(Date.now()-lastScan));const queued=ready&&scanOK&&s.auto&&s.group&&store.next(s.group);tick=setTimeout(()=>void worker(),queued?1000:scanOK?remaining:Math.min(s.interval*1000,10000));}
+
+async function stop(){if(stopping)return;stopping=true;ready=false;clearTimeout(tick);server.close();try{await client?.destroy();}catch{}process.exit(0);}process.on('SIGINT',stop);process.on('SIGTERM',stop);
