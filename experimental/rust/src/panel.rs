@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
 use tokio::{net::{TcpListener,TcpStream},io::{AsyncReadExt,AsyncWriteExt},task::JoinHandle};
 
 const HTML: &str = include_str!("panel.html");
-const CSS: &str = include_str!("../../../../public/style.css");
+const CSS: &str = include_str!("../../../public/style.css");
 const JS: &str = include_str!("panel.js");
 #[derive(Clone)]
 pub struct Panel {
