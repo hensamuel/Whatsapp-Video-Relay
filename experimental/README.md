@@ -1,34 +1,74 @@
-# Backends experimentais — Go e Rust
+# Protótipos nativos WVR — 0.1 experimental
 
-Esta branch isola os protótipos da versão funcional em main. Os dois backends são objetivos independentes, não apenas otimizações do Node.js.
+Dois executáveis independentes: Go (Whatsmeow, commit c9d56b97bb4c442a549805dc8421e097ad3f72f5) e Rust (whatsapp-rust, commit e5e92199132ae6bc8302df253c75402f56c9a370). Não executam Node.js nem Chromium. O shell compartilhado chama yt-dlp, FFprobe e FFmpeg apenas durante um trabalho.
 
-## Organização proposta
+## Compilar no Linux
 
-- experimental/go/: implementação nativa em Go; avaliar Whatsmeow como transporte multidispositivo.
-- experimental/rust/: implementação nativa em Rust; avaliar bibliotecas de transporte e a manutenção necessária antes de assumir compatibilidade.
-- experimental/benchmarks/: metodologia e resultados comparáveis.
+No CachyOS, instale as ferramentas necessárias (Go >= 1.26; Rust >= 1.95; GCC, pkg-config, FFmpeg e yt-dlp). O Rust usa SQLite incluído no backend. O Go usa CGO. Se preferir, instale yt-dlp e yt-dlp-threads em um venv conforme a documentação principal. Os launchers detectam .venv/bin/yt-dlp; WVR_YTDLP aceita um caminho absoluto alternativo.
 
-Nenhum protótipo funcional está implementado neste momento.
+```sh
+sudo pacman -S --needed go rust base-devel pkgconf ffmpeg yt-dlp
+git switch experimental
+git pull --ff-only
+cd experimental/go
+go mod tidy
+go test ./...
+go build -trimpath -ldflags="-s -w" -o wvr-go .
+cd ../rust
+cargo test
+cargo build --release
+cd ../..
+```
 
-## Critérios de paridade
+As dependências diretas de transporte estão fixadas nos commits indicados acima. Os arquivos go.sum e Cargo.lock serão gerados ao resolver dependências pela primeira vez; ainda não estão versionados. O workflow CI verifica compilações e testes sem autenticar no WhatsApp. 
 
-1. Vinculação via QR e sessão persistente, com armazenamento de credenciais isolado.
-2. Grupo explicitamente autorizado e envio inicialmente desativado.
-3. Recebimento de mensagens novas, histórico e reconexão; verificar histórico a cada 60 segundos.
-4. Detectar respostas manuais e duplicatas, preservar IDs e citar o link original sem inventar participantes.
-5. Download via yt-dlp/Threads, remux ou conversão FFmpeg sob demanda.
-6. Fila persistente, recuperação de falhas e estados de envio incerto; não repetir automaticamente envios incertos.
-7. Painel HTTP local equivalente, em português brasileiro.
-8. Testes de integração com transporte simulado e validação real em grupo de teste autorizado.
+## Vincular e observar (sem enviar)
 
-## Medição
+Pare o HVR anterior e use somente um protótipo de cada vez. Execute da raiz:
 
-Referência do Baileys: 158,1 MiB PSS em repouso, 0,03% CPU em 60 segundos. Medir cada implementação após sincronização, com mesma janela de histórico e fila vazia, usando PSS/USS/RSS, CPU, latência de detecção e picos durante download e envio. Registrar versão, hardware, duração e processos auxiliares. Medir também após execução prolongada.
+```sh
+./experimental/run-go.sh
+# OU
+./experimental/run-rust.sh
+```
 
-As metas de RAM são exploratórias, não garantias. Não comparar um protótipo desconectado com o backend atual conectado. Evitar um wrapper em Go/Rust que mantenha Node.js ou Chromium residente como transporte, pois não testaria a alternativa nativa pretendida.
+Escaneie o QR no celular (Aparelhos conectados). Quando uma mensagem chegar em grupo, o terminal mostra o JID daquele grupo. Não compartilhe o QR nem os identificadores privados. Pare o programa com Ctrl+C.
 
-## Segurança e promoção
+Cada backend tem sua própria sessão SQLite: ~/.config/wvr-native-go e ~/.config/wvr-native-rust (ou XDG_CONFIG_HOME). Nunca aponte WVR_NATIVE_DATA para o diretório do HVR antigo ou para o mesmo diretório de outro backend. O launcher aplica umask 077. Não publique bancos de sessão.
 
-Usar diretórios de dados e sessões separados, grupo de teste e envio desativado por padrão. Nunca publicar QR, credenciais, bancos reais, cookies ou mensagens privadas. Não executar duas instâncias de envio no mesmo grupo. Bibliotecas não oficiais podem mudar ou causar restrições na conta.
+## Teste real de envio
 
-Experimentos aprovados seguem para dev por integração seletiva e passam por testes de regressão antes de chegar a main. Não mesclar indiscriminadamente todos os protótipos.
+Crie um grupo de teste e use o JID identificado acima. Não use simultaneamente outro relay nesse grupo. No Fish ou Bash:
+
+```sh
+env WVR_GROUP='JID_DO_GRUPO@g.us' WVR_SEND=1 ./experimental/run-go.sh
+# OU
+env WVR_GROUP='JID_DO_GRUPO@g.us' WVR_SEND=1 ./experimental/run-rust.sh
+```
+
+Envie um link novo do Facebook, Instagram, Threads ou TikTok de outra conta, depois da conexão. A fila é processada a cada 60 segundos. Confira no WhatsApp se a resposta é um vídeo MP4 e cita o link original. Não use o grupo de produção enquanto os protótipos não forem validados.
+
+O envio fica desativado sem WVR_SEND=1; sem WVR_GROUP o programa apenas observa JIDs. O processamento exige grupo autorizado, mensagem recebida de outra conta, timestamp posterior à conexão e exatamente um link suportado. Um grupo de teste separado é essencial: as bases de deduplicação não são compartilhadas entre implementações.
+
+## Escopo e limitações
+
+- Sessão SQLite, QR, recepção de mensagens, fila limitada a 32 itens, download/conversão, upload e citação de mensagem original implementados no código.
+- Registro persistente de estados por ID (hash SHA-256) em arquivos privados, com reserva exclusiva e transições. Não é ainda a fila SQLite do WVR principal. Uma mensagem já reservada nunca é reenviada automaticamente; itens interrompidos, pendentes após reinício, incertos e excedentes exigem intervenção manual (não há UI de recuperação nesta etapa).
+- O ciclo de 60 segundos lê a fila local, não busca o histórico remoto. Eventos de histórico remoto, reconciliação integral, edição/exclusão em todos os formatos, respostas manuais fora da sessão ativa e paridade com o painel ainda não foram validados. Não há garantia de evitar uma resposta concorrente enviada manualmente.
+- Só mensagens de texto/link simples; não implementa todos os wrappers, legendas, cookies, remux sem recodificação ou todos os formatos do WVR principal. Conversão H.264/AAC com limite de 15 MiB; processos auxiliares sob demanda.
+- Protótipos em terminal, sem painel web nesta etapa. O código tem testes de domínio e de deduplicação. Compilação em CI e teste real são requisitos antes de qualquer promoção; nenhum teste real foi executado pelo autor do código neste ambiente.
+- APIs não oficiais sujeitas a mudanças; não há garantia de disponibilidade ou de ausência de restrições na conta.
+
+## Benchmark
+
+Use a mesma máquina, uma sessão já sincronizada, fila vazia e nenhuma mídia em processamento. Teste uma implementação por vez durante pelo menos 5 minutos. Compare PSS, USS, RSS e CPU do binário residente com o Baileys (158,1 MiB PSS e 0,03% CPU em repouso). Capture também picos do executável e dos subprocessos durante o processamento. 
+
+```sh
+smem -P 'wvr-go|wvr-rust' -t -k
+pidstat -p (pgrep -x wvr-go) 5 60
+# Fish: substitua wvr-go por wvr-rust no teste Rust.
+```
+
+Desconsidere o smem da soma. Não compare um cliente desconectado com um conectado.
+
+A promoção experimental -> dev -> main permanece seletiva e depende de testes reais de paridade.
