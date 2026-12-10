@@ -1,0 +1,46 @@
+name: Protótipos nativos
+on:
+  push:
+    branches: [experimental]
+    paths: ['experimental/**', '.github/workflows/native-prototypes.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: experimental/go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+      - run: go mod tidy
+      - run: go test ./...
+      - run: go build -trimpath -ldflags="-s -w" -o wvr-go .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wvr-go-linux-x86_64
+          path: experimental/go/wvr-go
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: experimental/rust
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo test
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wvr-rust-linux-x86_64
+          path: experimental/rust/target/release/wvr-rust
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n experimental/shared/media.sh && bash -n experimental/run-go.sh && bash -n experimental/run-rust.sh
