@@ -1,6 +1,6 @@
 [package]
 name = "wvr-rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 
@@ -10,7 +10,7 @@ fs2 = "0.4"
 qrcode = { version = "0.14", default-features = false }
 sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "process", "sync", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "process", "sync", "fs", "net", "io-util"] }
 url = "2"
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "e5e92199132ae6bc8302df253c75402f56c9a370" }
 

@@ -1,0 +1,98 @@
+use super::{Ledger, QrCode, Arc, Mutex, AtomicI64, Ordering};
+use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
+use tokio::{net::{TcpListener,TcpStream},io::{AsyncReadExt,AsyncWriteExt},task::JoinHandle};
+
+const HTML: &str = include_str!("panel.html");
+const CSS: &str = include_str!("../../../../public/style.css");
+const JS: &str = include_str!("panel.js");
+#[derive(Clone)]
+pub struct Panel {
+    ledger: Arc<Ledger>,
+    connected: Arc<AtomicI64>,
+    group: String,
+    send: bool,
+    qr: Arc<Mutex<Option<(std::time::Instant,String)>>>,
+}
+impl Panel {
+    pub fn new(ledger: Arc<Ledger>, connected: Arc<AtomicI64>, group:String, send:bool)->Self {
+        Self{ledger,connected,group,send,qr:Arc::new(Mutex::new(None))}
+    }
+    pub fn set_qr(&self, qr:&QrCode) {
+        let n=qr.width();
+        let mut svg=format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {0} {0}' width='280' height='280' shape-rendering='crispEdges'><path fill='white' d='M0 0H{0}V{0}H0Z'/><path fill='black' d='",n+8);
+        for y in 0..n { for x in 0..n {
+            if qr[(x,y)]==qrcode::Color::Dark { let _=write!(svg,"M{} {}h1v1h-1z",x+4,y+4); }
+        }}
+        svg.push_str("'/></svg>");
+        if let Ok(mut q)=self.qr.lock(){*q=Some((std::time::Instant::now(),svg));}
+    }
+    pub fn clear_qr(&self){if let Ok(mut q)=self.qr.lock(){*q=None;}}
+    fn qr(&self)->Option<String>{
+        if self.connected.load(Ordering::Acquire)!=0{return None}
+        self.qr.lock().ok()?.as_ref().filter(|(t,_)|t.elapsed()<Duration::from_secs(20)).map(|(_,s)|s.clone())
+    }
+    pub async fn start(self)->anyhow::Result<JoinHandle<()>>{
+        let port:u16=std::env::var("WVR_PANEL_PORT").unwrap_or_else(|_|"8765".into()).parse()?;
+        anyhow::ensure!(port!=0,"Porta do painel inválida");
+        let listener=TcpListener::bind(("127.0.0.1",port)).await?;
+        println!("Painel Rust: http://127.0.0.1:{port}");
+        let permits=Arc::new(tokio::sync::Semaphore::new(4));
+        Ok(tokio::spawn(async move{
+            while let Ok((stream,_))=listener.accept().await{
+                let Ok(permit)=permits.clone().try_acquire_owned() else {continue};
+                let panel=self.clone();
+                tokio::spawn(async move{
+                    let _permit=permit;
+                    let _=tokio::time::timeout(Duration::from_secs(3),panel.serve(stream,port)).await;
+                });
+            }
+        }))
+    }
+    fn state(&self)->String {
+        let mut counts=BTreeMap::<String,usize>::new();
+        let mut recent=Vec::new();
+        if let Ok(entries)=std::fs::read_dir(&self.ledger.dir){
+            for e in entries.flatten(){
+                let name=e.file_name().to_string_lossy().into_owned();
+                if name.len()!=64||!name.bytes().all(|b|b.is_ascii_hexdigit()){continue}
+                let Ok(meta)=e.metadata() else {continue};
+                if !meta.is_file()||meta.len()>32{continue}
+                let Ok(state)=std::fs::read_to_string(e.path()) else {continue};
+                let state=match state.as_str(){
+                    "queued"=>"pending","downloading"=>"downloading","sending"=>"sending","sent"=>"sent","manual"=>"manual","failed"=>"failed","uncertain"=>"uncertain","review"=>"review","invalidated"=>"skipped",_=>"review"
+                };
+                *counts.entry(state.into()).or_default()+=1;
+                recent.push((meta.modified().ok(),name,state));
+                if recent.len()>100 {recent.sort_unstable_by(|a,b|b.0.cmp(&a.0));recent.truncate(50);}
+            }
+        }
+        recent.sort_unstable_by(|a,b|b.0.cmp(&a.0));recent.truncate(50);
+        let counts=counts.iter().map(|(k,v)|format!("\"{k}\":{v}")).collect::<Vec<_>>().join(",");
+        let jobs=recent.iter().map(|(_,id,state)|format!("{{\"id\":\"{}\",\"status\":\"{state}\"}}",&id[..12])).collect::<Vec<_>>().join(",");
+        // group validated at startup; contains only digits, hyphen and @g.us.
+        format!("{{\"ready\":{},\"qr\":{},\"group\":\"{}\",\"auto\":{},\"counts\":{{{counts}}},\"jobs\":[{jobs}]}}",self.connected.load(Ordering::Acquire)!=0,self.qr().is_some(),self.group,self.send)
+    }
+    async fn serve(&self,mut stream:TcpStream,port:u16)->std::io::Result<()>{
+        let mut buf=[0u8;8192];let mut n=0;
+        while n<buf.len(){
+            let read=stream.read(&mut buf[n..]).await?;if read==0{return Ok(())}n+=read;
+            if buf[..n].windows(4).any(|w|w==b"\r\n\r\n"){break}
+        }
+        let Ok(req)=std::str::from_utf8(&buf[..n]) else {return Ok(())};
+        let mut lines=req.split("\r\n");
+        let first=lines.next().unwrap_or("");
+        let host=format!("127.0.0.1:{port}");let localhost=format!("localhost:{port}");
+        let valid=lines.any(|s|s.split_once(':').is_some_and(|(k,v)|k.eq_ignore_ascii_case("host")&&(v.trim()==host||v.trim()==localhost)));
+        let path=first.strip_prefix("GET ").and_then(|s|s.split_once(' ')).map(|(p,_)|p);
+        let (status,mime,body)=if !valid{("403 Forbidden","text/plain","Acesso local apenas".into())}else{match path{
+            Some("/")=>("200 OK","text/html; charset=utf-8",HTML.into()),
+            Some("/style.css")=>("200 OK","text/css; charset=utf-8",CSS.into()),
+            Some("/app.js")=>("200 OK","text/javascript; charset=utf-8",JS.into()),
+            Some("/api/state")=>("200 OK","application/json",self.state()),
+            Some("/qr.svg")=>match self.qr(){Some(s)=>("200 OK","image/svg+xml",s),None=>("404 Not Found","text/plain",String::new())},
+            _=>("404 Not Found","text/plain","Não encontrado".into())
+        }};
+        let head=format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\r\n",body.len());
+        stream.write_all(head.as_bytes()).await?;stream.write_all(body.as_bytes()).await
+    }
+}

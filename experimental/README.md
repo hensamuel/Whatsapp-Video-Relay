@@ -72,3 +72,6 @@ pidstat -p (pgrep -x wvr-go) 5 60
 Desconsidere o smem da soma. Não compare um cliente desconectado com um conectado.
 
 A promoção experimental -> dev -> main permanece seletiva e depende de testes reais de paridade.
+
+## Painel Rust 0.2.0
+A interface reaproveita o CSS original e é servida pelo próprio binário em http://127.0.0.1:8765 (WVR_PANEL_PORT permite outra porta). Pare o backend Node antes de iniciar. Mostra conexão, QR temporário, grupo configurado, modo de envio e estados locais. Somente leitura: seleção de grupo, envio e configuração continuam pelo terminal; não há busca de histórico, reenvio ou recuperação de fila. O painel não expõe links nem IDs completos. A atualização ocorre a cada cinco segundos somente com a página visível. Não há servidor Node nem dependências HTTP adicionais. O painel é local, não deve ser publicado por proxy. A compilação e o consumo desta revisão precisam ser validados.

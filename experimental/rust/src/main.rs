@@ -1,3 +1,4 @@
+mod panel;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use qrcode::{QrCode, render::unicode};
@@ -123,14 +124,22 @@ async fn main() -> Result<()> {
     let script = fs::canonicalize(env::var_os("WVR_MEDIA_SCRIPT").map(PathBuf::from).unwrap_or_else(||PathBuf::from("../shared/media.sh")))?;
     let (tx,rx) = mpsc::channel::<Job>(32);
     let connected = Arc::new(AtomicI64::new(0));
+    let panel = panel::Panel::new(ledger.clone(), connected.clone(), group.clone(), send);
+    let panel_task = panel.clone().start().await?;
     let store = SqliteStore::open(base.join("session.sqlite").to_str().context("Caminho inválido")?).await?;
     let bot = Bot::builder().with_backend(store)
-        .on_qr_code(|code,_| async move {
-            if let Ok(qr) = QrCode::new(code.as_bytes()) { println!("{}",qr.render::<unicode::Dense1x2>().build()); }
+        .on_qr_code({
+            let panel=panel.clone();
+            move |code,_| { let panel=panel.clone(); async move {
+                if let Ok(qr) = QrCode::new(code.as_bytes()) {
+                    panel.set_qr(&qr);
+                    println!("{}",qr.render::<unicode::Dense1x2>().build());
+                }
+            }}
         })
         .on_connected({
-            let connected = connected.clone();
-            move |_| { let connected=connected.clone(); async move { connected.store(now(),Ordering::Release); println!("Conectado (Rust)"); } }
+            let connected = connected.clone(); let panel=panel.clone();
+            move |_| { let connected=connected.clone(); let panel=panel.clone(); async move { connected.store(now(),Ordering::Release); panel.clear_qr(); println!("Conectado (Rust)"); } }
         })
         .on_event_for(&[EventKind::Disconnected], {
             let connected=connected.clone();
@@ -181,6 +190,7 @@ async fn main() -> Result<()> {
         _ = shutdown_signal() => { connected.store(0,Ordering::Release); worker.abort(); let _=handle.shutdown().await; }
     }
     worker.abort();
+    panel_task.abort();
     Ok(())
 }
 
