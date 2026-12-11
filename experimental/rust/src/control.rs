@@ -1,0 +1,76 @@
+use super::{Ledger,hash,Arc,Mutex,AtomicI64,Ordering};
+use anyhow::{Context,Result,ensure};
+use std::{fs,path::{Path,PathBuf},env};
+use serde::{Serialize,Deserialize};
+
+#[derive(Clone,Default,Serialize,Deserialize)]
+pub struct Preferences { pub group:String, #[serde(default)] pub name:String }
+struct Runtime { prefs:Preferences, auto:bool, generation:u64, ledger:Arc<Ledger> }
+pub struct Control { base:PathBuf, state:Mutex<Runtime>, ledger_lock:Arc<Mutex<()>> }
+pub fn valid_group(group:&str)->bool {
+    group.split_once('@').is_some_and(|(local,server)| server=="g.us"&&!local.is_empty()&&local.len()<=64&&local.bytes().all(|b|b.is_ascii_digit()||b==b'-'))
+}
+impl Control {
+    fn ledger(base:&Path,group:&str,lock:Arc<Mutex<()>>)->Result<Arc<Ledger>>{
+        let dir=base.join("jobs").join(hash(group));
+        fs::create_dir_all(&dir)?;
+        Ok(Arc::new(Ledger{dir,lock}))
+    }
+    fn save(base:&Path,prefs:&Preferences)->Result<()>{
+        let mut tmp=tempfile::NamedTempFile::new_in(base)?;
+        serde_json::to_writer(tmp.as_file_mut(),prefs)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(base.join("settings.json"))?;
+        Ok(())
+    }
+    pub fn open(base:&Path)->Result<Self>{
+        let mut prefs:Preferences=match fs::read(base.join("settings.json")){
+            Ok(b)=>serde_json::from_slice(&b).context("Configuração inválida")?,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Preferences::default(),
+            Err(e)=>return Err(e.into()),
+        };
+        if let Ok(group)=env::var("WVR_GROUP"){if prefs.group!=group{prefs=Preferences{group,name:String::new()};}}
+        ensure!(prefs.group.is_empty()||valid_group(&prefs.group),"Grupo inválido");
+        let auto=env::var("WVR_SEND").as_deref()==Ok("1");
+        ensure!(!auto||!prefs.group.is_empty(),"Defina um grupo antes de habilitar envio");
+        let ledger_lock=Arc::new(Mutex::new(()));
+        let ledger=Self::ledger(base,&prefs.group,ledger_lock.clone())?;
+        Ok(Self{base:base.to_owned(),state:Mutex::new(Runtime{prefs,auto,generation:1,ledger}),ledger_lock})
+    }
+    pub fn snapshot(&self)->(String,bool,u64,Arc<Ledger>){
+        let s=self.state.lock().unwrap();
+        (s.prefs.group.clone(),s.auto,s.generation,s.ledger.clone())
+    }
+    pub fn display(&self)->(Preferences,bool,Arc<Ledger>){
+        let s=self.state.lock().unwrap();(s.prefs.clone(),s.auto,s.ledger.clone())
+    }
+    pub fn authorized(&self,generation:u64)->bool{
+        let s=self.state.lock().unwrap();s.auto&&s.generation==generation&&!s.prefs.group.is_empty()
+    }
+    pub fn begin_send(&self,generation:u64,connected:&AtomicI64,epoch:i64,ledger:&Ledger,id:&str)->bool{
+        let s=self.state.lock().unwrap();
+        s.auto&&s.generation==generation&&epoch!=0&&connected.load(Ordering::Acquire)==epoch&&ledger.transition(id,"downloading","sending")
+    }
+    pub fn select(&self,group:String,name:String)->Result<()>{
+        ensure!(valid_group(&group),"Grupo inválido");
+        let mut s=self.state.lock().unwrap();
+        ensure!(!s.auto,"Pause o envio antes de trocar de grupo");
+        let prefs=Preferences{group,name};
+        let ledger=Self::ledger(&self.base,&prefs.group,self.ledger_lock.clone())?;
+        Self::save(&self.base,&prefs)?;
+        s.prefs=prefs;s.ledger=ledger;s.generation=s.generation.wrapping_add(1);
+        Ok(())
+    }
+    pub fn toggle(&self,auto:bool,ready:bool)->Result<()>{
+        let mut s=self.state.lock().unwrap();
+        ensure!(!auto||(ready&&!s.prefs.group.is_empty()),"Conecte e selecione um grupo antes de ativar");
+        if s.auto!=auto {s.auto=auto;s.generation=s.generation.wrapping_add(1);}
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]fn group_validation(){assert!(valid_group("123-456@g.us"));assert!(!valid_group("123@s.whatsapp.net"));assert!(!valid_group("@g.us"));}
+    #[test]fn persistence_format(){let d=tempfile::tempdir().unwrap();let p=Preferences{group:"123@g.us".into(),name:"Teste".into()};Control::save(d.path(),&p).unwrap();let r:Preferences=serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();assert_eq!(r.group,p.group);assert_eq!(r.name,p.name);}
+}

@@ -1,4 +1,6 @@
-use super::{Ledger, QrCode, Arc, Mutex, AtomicI64, Ordering};
+use super::{QrCode, Arc, Mutex, AtomicI64, Ordering, control::{Control,valid_group}};
+use whatsapp_rust::Client;
+use serde_json::{json,Value};
 use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
 use tokio::{net::{TcpListener,TcpStream},io::{AsyncReadExt,AsyncWriteExt},task::JoinHandle};
 
@@ -7,15 +9,46 @@ const CSS: &str = include_str!("../../../public/style.css");
 const JS: &str = include_str!("panel.js");
 #[derive(Clone)]
 pub struct Panel {
-    ledger: Arc<Ledger>,
+    control: Arc<Control>,
     connected: Arc<AtomicI64>,
-    group: String,
-    send: bool,
+    client: Arc<Mutex<Option<Arc<Client>>>>,
+    groups: Arc<Mutex<BTreeMap<String,String>>>,
+    list_lock: Arc<tokio::sync::Mutex<()>>,
     qr: Arc<Mutex<Option<(std::time::Instant,String)>>>,
 }
 impl Panel {
-    pub fn new(ledger: Arc<Ledger>, connected: Arc<AtomicI64>, group:String, send:bool)->Self {
-        Self{ledger,connected,group,send,qr:Arc::new(Mutex::new(None))}
+    pub fn new(control:Arc<Control>,connected:Arc<AtomicI64>)->Self {
+        Self{control,connected,client:Arc::new(Mutex::new(None)),groups:Arc::new(Mutex::new(BTreeMap::new())),list_lock:Arc::new(tokio::sync::Mutex::new(())),qr:Arc::new(Mutex::new(None))}
+    }
+    pub fn set_client(&self,client:Option<Arc<Client>>){
+        *self.client.lock().unwrap()=client;
+        self.groups.lock().unwrap().clear();
+    }
+    async fn list_groups(&self)->anyhow::Result<Value>{
+        let _guard=self.list_lock.try_lock().map_err(|_|anyhow::anyhow!("Consulta já em andamento"))?;
+        let epoch=self.connected.load(Ordering::Acquire);
+        anyhow::ensure!(epoch!=0,"WhatsApp desconectado");
+        let client=self.client.lock().unwrap().clone().ok_or_else(||anyhow::anyhow!("Cliente indisponível"))?;
+        let list=tokio::time::timeout(Duration::from_secs(12),client.groups().list_participating()).await??;
+        anyhow::ensure!(self.connected.load(Ordering::Acquire)==epoch,"Conexão alterada");
+        let map:BTreeMap<String,String>=list.into_iter().filter_map(|g|{let id=g.id.to_string();valid_group(&id).then(||{let name=g.subject.unwrap_or_else(||id.clone());(id,name)})}).collect();
+        let result=map.iter().map(|(id,name)|json!({"id":id,"name":name})).collect::<Vec<_>>();
+        *self.groups.lock().unwrap()=map;
+        Ok(json!(result))
+    }
+    fn settings(&self,body:&[u8])->anyhow::Result<Value>{
+        let v:Value=serde_json::from_slice(body)?;
+        let obj=v.as_object().ok_or_else(||anyhow::anyhow!("Configuração inválida"))?;
+        anyhow::ensure!(obj.len()==1,"Envie uma configuração por vez");
+        if let Some(group)=v.get("group").and_then(Value::as_str){
+            anyhow::ensure!(self.connected.load(Ordering::Acquire)!=0,"WhatsApp desconectado");
+            let name=self.groups.lock().unwrap().get(group).cloned().ok_or_else(||anyhow::anyhow!("Liste os grupos antes de selecionar"))?;
+            self.control.select(group.to_owned(),name)?;
+        }else if let Some(auto)=v.get("auto").and_then(Value::as_bool){
+            if auto {anyhow::ensure!(self.groups.lock().unwrap().contains_key(&self.control.snapshot().0),"Liste os grupos para confirmar a participação antes de ativar");}
+            self.control.toggle(auto,self.connected.load(Ordering::Acquire)!=0)?;
+        }else{anyhow::bail!("Configuração não suportada")}
+        Ok(json!({"ok":true}))
     }
     pub fn set_qr(&self, qr:&QrCode) {
         let n=qr.width();
@@ -43,15 +76,16 @@ impl Panel {
                 let panel=self.clone();
                 tokio::spawn(async move{
                     let _permit=permit;
-                    let _=tokio::time::timeout(Duration::from_secs(3),panel.serve(stream,port)).await;
+                    let _=tokio::time::timeout(Duration::from_secs(16),panel.serve(stream,port)).await;
                 });
             }
         }))
     }
     fn state(&self)->String {
+        let (prefs,auto,ledger)=self.control.display();
         let mut counts=BTreeMap::<String,usize>::new();
         let mut recent=Vec::new();
-        if let Ok(entries)=std::fs::read_dir(&self.ledger.dir){
+        if let Ok(entries)=std::fs::read_dir(&ledger.dir){
             for e in entries.flatten(){
                 let name=e.file_name().to_string_lossy().into_owned();
                 if name.len()!=64||!name.bytes().all(|b|b.is_ascii_hexdigit()){continue}
@@ -67,29 +101,46 @@ impl Panel {
             }
         }
         recent.sort_unstable_by(|a,b|b.0.cmp(&a.0));recent.truncate(50);
-        let counts=counts.iter().map(|(k,v)|format!("\"{k}\":{v}")).collect::<Vec<_>>().join(",");
-        let jobs=recent.iter().map(|(_,id,state)|format!("{{\"id\":\"{}\",\"status\":\"{state}\"}}",&id[..12])).collect::<Vec<_>>().join(",");
-        // group validated at startup; contains only digits, hyphen and @g.us.
-        format!("{{\"ready\":{},\"qr\":{},\"group\":\"{}\",\"auto\":{},\"counts\":{{{counts}}},\"jobs\":[{jobs}]}}",self.connected.load(Ordering::Acquire)!=0,self.qr().is_some(),self.group,self.send)
+        let jobs=recent.iter().map(|(time,id,state)|{
+            let path=ledger.dir.join("meta").join(id);
+            let meta=std::fs::metadata(&path).ok().filter(|m|m.len()<=16384).and_then(|_|std::fs::read(path).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+            json!({"id":&id[..12],"status":state,"url":meta["url"],"error":meta["error"],"ts":time.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs())})
+        }).collect::<Vec<_>>();
+        json!({"ready":self.connected.load(Ordering::Acquire)!=0,"qr":self.qr().is_some(),"group":prefs.group,"name":prefs.name,"auto":auto,"counts":counts,"jobs":jobs}).to_string()
     }
     async fn serve(&self,mut stream:TcpStream,port:u16)->std::io::Result<()>{
         let mut buf=[0u8;8192];let mut n=0;
-        while n<buf.len(){
+        let header_end=loop{
+            if let Some(i)=buf[..n].windows(4).position(|w|w==b"\r\n\r\n"){break i+4}
+            if n==buf.len(){return Ok(())}
             let read=stream.read(&mut buf[n..]).await?;if read==0{return Ok(())}n+=read;
-            if buf[..n].windows(4).any(|w|w==b"\r\n\r\n"){break}
-        }
-        let Ok(req)=std::str::from_utf8(&buf[..n]) else {return Ok(())};
+        };
+        let Ok(req)=std::str::from_utf8(&buf[..header_end]) else {return Ok(())};
         let mut lines=req.split("\r\n");
         let first=lines.next().unwrap_or("");
+        let mut parts=first.split_whitespace();
+        let method=parts.next().unwrap_or("").to_owned();let path=parts.next().unwrap_or("").to_owned();
+        if parts.next()!=Some("HTTP/1.1"){return Ok(())}
+        let headers=lines.filter_map(|s|s.split_once(':')).map(|(k,v)|(k.to_ascii_lowercase(),v.trim().to_owned())).collect::<Vec<_>>();
+        let get=|key:&str|headers.iter().find(|(k,_)|k==key).map(|(_,v)|v.as_str()).unwrap_or("");
         let host=format!("127.0.0.1:{port}");let localhost=format!("localhost:{port}");
-        let valid=lines.any(|s|s.split_once(':').is_some_and(|(k,v)|k.eq_ignore_ascii_case("host")&&(v.trim()==host||v.trim()==localhost)));
-        let path=first.strip_prefix("GET ").and_then(|s|s.split_once(' ')).map(|(p,_)|p);
-        let (status,mime,body)=if !valid{("403 Forbidden","text/plain","Acesso local apenas".into())}else{match path{
-            Some("/")=>("200 OK","text/html; charset=utf-8",HTML.into()),
-            Some("/style.css")=>("200 OK","text/css; charset=utf-8",CSS.into()),
-            Some("/app.js")=>("200 OK","text/javascript; charset=utf-8",JS.into()),
-            Some("/api/state")=>("200 OK","application/json",self.state()),
-            Some("/qr.svg")=>match self.qr(){Some(s)=>("200 OK","image/svg+xml",s),None=>("404 Not Found","text/plain",String::new())},
+        let valid=headers.iter().filter(|(k,_)|k=="host").count()==1&&(get("host")==host||get("host")==localhost);
+        let origin=format!("http://{}",get("host"));
+        let write_ok=get("origin")==origin&&get("x-wvr-action")=="1"&&get("content-type")=="application/json"&&!headers.iter().any(|(k,_)|k=="transfer-encoding")&&headers.iter().filter(|(k,_)|k=="content-length").count()==1;
+        let (status,mime,body)=if !valid{("403 Forbidden","text/plain","Acesso local apenas".into())}else{match (method.as_str(),path.as_str()){
+            ("GET","/")=>("200 OK","text/html; charset=utf-8",HTML.into()),
+            ("GET","/style.css")=>("200 OK","text/css; charset=utf-8",CSS.into()),
+            ("GET","/app.js")=>("200 OK","text/javascript; charset=utf-8",JS.into()),
+            ("GET","/api/state")=>("200 OK","application/json",self.state()),
+            ("GET","/qr.svg")=>match self.qr(){Some(s)=>("200 OK","image/svg+xml",s),None=>("404 Not Found","text/plain",String::new())},
+            ("POST","/api/groups" | "/api/settings") if write_ok=>{
+                let Ok(len)=get("content-length").parse::<usize>() else {return Ok(())};
+                if len>4096||header_end+len>buf.len(){return Ok(())}
+                while n<header_end+len {let read=stream.read(&mut buf[n..header_end+len]).await?;if read==0{return Ok(())}n+=read;}
+                let result=if path=="/api/groups"{self.list_groups().await}else{self.settings(&buf[header_end..header_end+len])};
+                match result {Ok(v)=>("200 OK","application/json",v.to_string()),Err(e)=>("400 Bad Request","application/json",json!({"error":e.to_string()}).to_string())}
+            },
+            ("POST",_)=>("403 Forbidden","application/json",json!({"error":"Origem ou requisição inválida"}).to_string()),
             _=>("404 Not Found","text/plain","Não encontrado".into())
         }};
         let head=format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\r\n",body.len());

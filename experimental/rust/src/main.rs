@@ -1,4 +1,5 @@
 mod panel;
+mod control;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use qrcode::{QrCode, render::unicode};
@@ -23,13 +24,28 @@ fn single_link(text: &str) -> Option<String> {
     }
     found
 }
-struct Ledger { dir: PathBuf, lock: Mutex<()> }
+struct Ledger { dir: PathBuf, lock: Arc<Mutex<()>> }
 impl Ledger {
     fn path(&self, id: &str) -> PathBuf { self.dir.join(hash(id)) }
     fn reserve(&self, id: &str) -> bool {
         let Ok(_guard) = self.lock.lock() else { return false };
         let Ok(mut f) = fs::OpenOptions::new().write(true).create_new(true).open(self.path(id)) else { return false };
         f.write_all(b"queued").and_then(|_| f.sync_all()).is_ok()
+    }
+    fn metadata(&self,id:&str,link:&str,error:&str)->Result<()> {
+        let dir=self.dir.join("meta");
+        fs::create_dir_all(&dir)?;
+        let mut tmp=tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(tmp.as_file_mut(),&serde_json::json!({"url":link,"error":error}))?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dir.join(hash(id)))?;
+        Ok(())
+    }
+    fn mark_manual(&self,id:&str)->Result<()> {
+        let _guard=self.lock.lock().map_err(|_|anyhow::anyhow!("Fila indisponível"))?;
+        let current=fs::read_to_string(self.path(id)).unwrap_or_default();
+        if current!="sent" && current!="invalidated" { self.write(id,"manual")?; }
+        Ok(())
     }
     fn write(&self, id: &str, state: &str) -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -47,7 +63,7 @@ impl Ledger {
         fs::read_to_string(self.path(id)).is_ok_and(|s| s == old) && self.write(id,next).is_ok()
     }
 }
-struct Job { id: String, link: String, context: MessageContext }
+struct Job { id: String, link: String, context: MessageContext, ledger: Arc<Ledger>, generation:u64, epoch:i64 }
 
 async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
     let dir = tempfile::tempdir()?;
@@ -74,27 +90,34 @@ async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
     Ok(message)
 }
 
-async fn worker(mut rx: mpsc::Receiver<Job>, ledger: Arc<Ledger>, script: PathBuf, connected: Arc<AtomicI64>) {
+async fn worker(mut rx: mpsc::Receiver<Job>, control: Arc<control::Control>, script: PathBuf, connected: Arc<AtomicI64>) {
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
     loop {
         tick.tick().await;
-        let n = rx.len();
-        for _ in 0..n {
-            let Ok(job) = rx.try_recv() else { break };
-            if !ledger.transition(&job.id,"queued","downloading") { continue }
-            let epoch = connected.load(Ordering::Acquire);
-            if epoch == 0 { ledger.transition(&job.id,"downloading","failed"); continue }
+        for _ in 0..rx.len() {
+            let Ok(job)=rx.try_recv() else {break};
+            let ledger=&job.ledger;
+            let authorized=|| control.authorized(job.generation) && connected.load(Ordering::Acquire)==job.epoch;
+            if !authorized() {
+                if ledger.transition(&job.id,"queued","review"){let _=ledger.metadata(&job.id,&job.link,"Autorização ou conexão mudou; confira a mensagem manualmente.");}
+                continue
+            }
+            if !ledger.transition(&job.id,"queued","downloading"){continue}
             match prepare(&job,&script).await {
-                Ok(message) if connected.load(Ordering::Acquire) == epoch => {
-                    if !ledger.transition(&job.id,"downloading","sending") { continue }
+                Ok(message) => {
+                    // Lineariza a autorização com a pausa. Um envio já iniciado pode terminar.
+                    if !control.begin_send(job.generation,&connected,job.epoch,ledger,&job.id) {
+                        if ledger.transition(&job.id,"downloading","review"){let _=ledger.metadata(&job.id,&job.link,"Envio pausado ou conexão alterada.");}
+                        continue
+                    }
                     match job.context.send_message(message).await {
-                        Ok(_) => { ledger.transition(&job.id,"sending","sent"); println!("Vídeo enviado com citação"); }
-                        Err(_) => { ledger.transition(&job.id,"sending","uncertain"); eprintln!("Envio incerto; conferir manualmente"); }
+                        Ok(_) => {ledger.transition(&job.id,"sending","sent"); println!("Vídeo enviado com citação");}
+                        Err(_) => {if ledger.transition(&job.id,"sending","uncertain"){let _=ledger.metadata(&job.id,&job.link,"Falha ou confirmação de envio ausente; confira no WhatsApp.");} }
                     }
                 }
-                _ => { ledger.transition(&job.id,"downloading","failed"); eprintln!("Falha na preparação"); }
+                Err(e) => {if ledger.transition(&job.id,"downloading","failed"){let _=ledger.metadata(&job.id,&job.link,&format!("Falha na preparação: {}", e.root_cause()));} }
             }
         }
     }
@@ -110,21 +133,11 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&base)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(base.join("lock"))?;
     FileExt::try_lock_exclusive(&lock).context("Instância Rust já em execução")?;
-    let group = env::var("WVR_GROUP").unwrap_or_default();
-    let send = env::var("WVR_SEND").as_deref() == Ok("1");
-    ensure!(!send || !group.is_empty(), "Defina WVR_GROUP antes de habilitar envio");
-    if !group.is_empty() {
-        let (local,server) = group.split_once('@').context("JID inválido")?;
-        ensure!(server == "g.us" && !local.is_empty() && local.bytes().all(|b| b.is_ascii_digit() || b == b'-'), "Grupo inválido");
-        let _: Jid = group.parse().map_err(|_| anyhow::anyhow!("JID inválido"))?;
-    }
-    let dir = base.join("jobs").join(hash(&group));
-    fs::create_dir_all(&dir)?;
-    let ledger = Arc::new(Ledger{dir,lock:Mutex::new(())});
+    let control=Arc::new(control::Control::open(&base)?);
     let script = fs::canonicalize(env::var_os("WVR_MEDIA_SCRIPT").map(PathBuf::from).unwrap_or_else(||PathBuf::from("../shared/media.sh")))?;
     let (tx,rx) = mpsc::channel::<Job>(32);
     let connected = Arc::new(AtomicI64::new(0));
-    let panel = panel::Panel::new(ledger.clone(), connected.clone(), group.clone(), send);
+    let panel = panel::Panel::new(control.clone(), connected.clone());
     let panel_task = panel.clone().start().await?;
     let store = SqliteStore::open(base.join("session.sqlite").to_str().context("Caminho inválido")?).await?;
     let bot = Bot::builder().with_backend(store)
@@ -139,30 +152,31 @@ async fn main() -> Result<()> {
         })
         .on_connected({
             let connected = connected.clone(); let panel=panel.clone();
-            move |_| { let connected=connected.clone(); let panel=panel.clone(); async move { connected.store(now(),Ordering::Release); panel.clear_qr(); println!("Conectado (Rust)"); } }
+            move |client| { let connected=connected.clone(); let panel=panel.clone(); async move { panel.set_client(Some(client)); connected.store(now(),Ordering::Release); panel.clear_qr(); println!("Conectado (Rust)"); } }
         })
         .on_event_for(&[EventKind::Disconnected], {
-            let connected=connected.clone();
-            move |_,_| { let connected=connected.clone(); async move { connected.store(0,Ordering::Release); eprintln!("Desconectado"); } }
+            let connected=connected.clone(); let panel=panel.clone();
+            move |_,_| { let connected=connected.clone(); let panel=panel.clone(); async move { connected.store(0,Ordering::Release); panel.set_client(None); eprintln!("Desconectado"); } }
         })
         .on_logged_out({
-            let connected = connected.clone();
-            move |_| { let connected=connected.clone(); async move { connected.store(0,Ordering::Release); eprintln!("Sessão encerrada"); } }
+            let connected = connected.clone(); let panel=panel.clone();
+            move |_| { let connected=connected.clone(); let panel=panel.clone(); async move { connected.store(0,Ordering::Release); panel.set_client(None); eprintln!("Sessão encerrada"); } }
         })
         .on_message({
-            let connected=connected.clone(); let ledger=ledger.clone();
+            let connected=connected.clone(); let control=control.clone();
             move |ctx| {
-                let group=group.clone(); let tx=tx.clone(); let ledger=ledger.clone(); let connected=connected.clone();
+                let control=control.clone(); let tx=tx.clone(); let connected=connected.clone();
                 async move {
                     let s=&ctx.info.source;
                     if !s.is_group { return }
                     let chat=s.chat.to_string();
+                    let (group,send,generation,ledger)=control.snapshot();
                     if group.is_empty() { println!("Grupo observado: {chat}"); return }
                     if chat != group { return }
                     if s.is_from_me {
                         if let Some(c)=ctx.message.video_message.as_option().and_then(|v|v.context_info.as_option()) {
                             if let Some(id)=c.stanza_id.as_deref() {
-                                if !id.is_empty() && c.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group) { let _=ledger.update(id,"manual"); }
+                                if !id.is_empty() && c.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group) { let _=ledger.mark_manual(id); }
                             }
                         }
                         return
@@ -177,13 +191,16 @@ async fn main() -> Result<()> {
                     if !(sender.ends_with("@lid")||sender.ends_with("@s.whatsapp.net")) { return }
                     let Some(link)=ctx.message.text_content().and_then(single_link) else {return};
                     let id=ctx.info.id.as_str().to_owned();
-                    if id.is_empty() || !ledger.reserve(&id) { return }
-                    if tx.try_send(Job{id:id.clone(),link,context:ctx}).is_err() { let _=ledger.update(&id,"review"); }
+                    if id.is_empty() || link.len()>4096 || !control.authorized(generation) || !ledger.reserve(&id) { return }
+                    if ledger.metadata(&id,&link,"").is_err(){let _=ledger.update(&id,"review");return}
+                    if tx.try_send(Job{id:id.clone(),link:link.clone(),context:ctx,ledger:ledger.clone(),generation,epoch}).is_err() {
+                        if ledger.transition(&id,"queued","review"){let _=ledger.metadata(&id,&link,"Fila cheia; confira manualmente.");}
+                    }
                 }
             }
         }).build().await?;
-    println!("Modo envio: {send}; ciclo local: 60s");
-    let worker=tokio::spawn(worker(rx,ledger,script,connected.clone()));
+    println!("Modo envio: {}; ciclo local: 60s",control.snapshot().1);
+    let worker=tokio::spawn(worker(rx,control,script,connected.clone()));
     let mut handle=bot.spawn();
     tokio::select! {
         _ = &mut handle => {}
@@ -204,7 +221,7 @@ mod tests {
     }
     #[test] fn ledger() {
         let dir=tempfile::tempdir().unwrap();
-        let l=Ledger{dir:dir.path().to_owned(),lock:Mutex::new(())};
+        let l=Ledger{dir:dir.path().to_owned(),lock:Arc::new(Mutex::new(()))};
         assert!(l.reserve("abc"));assert!(!l.reserve("abc"));
         assert!(l.transition("abc","queued","sending"));
         l.update("abc","manual").unwrap();
