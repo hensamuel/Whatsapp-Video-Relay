@@ -104,9 +104,9 @@ impl Panel {
         let jobs=recent.iter().map(|(time,id,state)|{
             let path=ledger.dir.join("meta").join(id);
             let meta=std::fs::metadata(&path).ok().filter(|m|m.len()<=16384).and_then(|_|std::fs::read(path).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
-            json!({"id":&id[..12],"status":state,"url":meta["url"],"error":meta["error"],"ts":time.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs())})
+            json!({"id":&id[..12],"status":state,"url":meta["url"],"error":meta["error"],"ts":meta["ts"].as_i64().or_else(||time.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs() as i64)),"source":meta["source"]})
         }).collect::<Vec<_>>();
-        json!({"ready":self.connected.load(Ordering::Acquire)!=0,"qr":self.qr().is_some(),"group":prefs.group,"name":prefs.name,"auto":auto,"counts":counts,"jobs":jobs}).to_string()
+        json!({"ready":self.connected.load(Ordering::Acquire)!=0,"qr":self.qr().is_some(),"group":prefs.group,"name":prefs.name,"auto":auto,"counts":counts,"jobs":jobs,"history":self.control.history_status()}).to_string()
     }
     async fn serve(&self,mut stream:TcpStream,port:u16)->std::io::Result<()>{
         let mut buf=[0u8;8192];let mut n=0;
@@ -134,11 +134,11 @@ impl Panel {
             ("GET","/app.js")=>("200 OK","text/javascript; charset=utf-8",JS.into()),
             ("GET","/api/state")=>("200 OK","application/json",self.state()),
             ("GET","/qr.svg")=>match self.qr(){Some(s)=>("200 OK","image/svg+xml",s),None=>("404 Not Found","text/plain",String::new())},
-            ("POST","/api/groups" | "/api/settings") if write_ok=>{
+            ("POST","/api/groups" | "/api/settings" | "/api/history") if write_ok=>{
                 let Ok(len)=get("content-length").parse::<usize>() else {return Ok(())};
                 if len>4096||header_end+len>buf.len(){return Ok(())}
                 while n<header_end+len {let read=stream.read(&mut buf[n..header_end+len]).await?;if read==0{return Ok(())}n+=read;}
-                let result=if path=="/api/groups"{self.list_groups().await}else{self.settings(&buf[header_end..header_end+len])};
+                let result=if path=="/api/groups"{self.list_groups().await}else if path=="/api/history"{let control=self.control.clone();match tokio::task::spawn_blocking(move||control.check_history()).await{Ok(r)=>r,Err(e)=>Err(e.into())}}else{self.settings(&buf[header_end..header_end+len])};
                 match result {Ok(v)=>("200 OK","application/json",v.to_string()),Err(e)=>("400 Bad Request","application/json",json!({"error":e.to_string()}).to_string())}
             },
             ("POST",_)=>("403 Forbidden","application/json",json!({"error":"Origem ou requisição inválida"}).to_string()),

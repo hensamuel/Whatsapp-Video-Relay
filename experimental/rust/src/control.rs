@@ -5,7 +5,7 @@ use serde::{Serialize,Deserialize};
 
 #[derive(Clone,Default,Serialize,Deserialize)]
 pub struct Preferences { pub group:String, #[serde(default)] pub name:String }
-struct Runtime { prefs:Preferences, auto:bool, generation:u64, active_since:i64, ledger:Arc<Ledger> }
+struct Runtime { prefs:Preferences, auto:bool, generation:u64, active_since:i64, ledger:Arc<Ledger>, checked:bool, report:Option<serde_json::Value>, sync_count:usize }
 pub struct Control { base:PathBuf, state:Mutex<Runtime>, ledger_lock:Arc<Mutex<()>> }
 pub fn valid_group(group:&str)->bool {
     group.split_once('@').is_some_and(|(local,server)| server=="g.us"&&!local.is_empty()&&local.len()<=64&&local.bytes().all(|b|b.is_ascii_digit()||b==b'-'))
@@ -31,11 +31,12 @@ impl Control {
         };
         if let Ok(group)=env::var("WVR_GROUP"){if prefs.group!=group{prefs=Preferences{group,name:String::new()};}}
         ensure!(prefs.group.is_empty()||valid_group(&prefs.group),"Grupo inválido");
-        let auto=env::var("WVR_SEND").as_deref()==Ok("1");
-        ensure!(!auto||!prefs.group.is_empty(),"Defina um grupo antes de habilitar envio");
+        let auto=false;
+        if env::var("WVR_SEND").as_deref()==Ok("1"){eprintln!("Ativação pelo terminal desabilitada nesta versão; verifique o histórico pelo painel.");}
         let ledger_lock=Arc::new(Mutex::new(()));
         let ledger=Self::ledger(base,&prefs.group,ledger_lock.clone())?;
-        Ok(Self{base:base.to_owned(),state:Mutex::new(Runtime{prefs,auto,generation:1,active_since:now(),ledger}),ledger_lock})
+        for entry in fs::read_dir(base.join("jobs"))? {let e=entry?;let name=e.file_name().to_string_lossy().into_owned();if name.len()==64&&name.bytes().all(|b|b.is_ascii_hexdigit())&&e.file_type()?.is_dir(){super::history::recover(&Ledger{dir:e.path(),lock:ledger_lock.clone()})?;}}
+        Ok(Self{base:base.to_owned(),state:Mutex::new(Runtime{prefs,auto,generation:1,active_since:now(),ledger,checked:false,report:None,sync_count:0}),ledger_lock})
     }
     pub fn snapshot(&self)->(String,bool,u64,Arc<Ledger>){
         let s=self.state.lock().unwrap();
@@ -43,6 +44,17 @@ impl Control {
     }
     pub fn display(&self)->(Preferences,bool,Arc<Ledger>){
         let s=self.state.lock().unwrap();(s.prefs.clone(),s.auto,s.ledger.clone())
+    }
+    pub fn history_status(&self)->serde_json::Value{let s=self.state.lock().unwrap();serde_json::json!({"checked":s.checked,"report":s.report,"sync_count":s.sync_count})}
+    pub fn note_sync(&self,group:&str,count:usize){let mut s=self.state.lock().unwrap();if s.prefs.group==group{s.sync_count=s.sync_count.saturating_add(count);}}
+    pub fn check_history(&self)->Result<serde_json::Value>{
+        let mut s=self.state.lock().unwrap();
+        ensure!(!s.auto&&!s.prefs.group.is_empty(),"Pause o envio e selecione um grupo");
+        s.checked=false;s.report=None;
+        let path=super::history::legacy_path();
+        let result=super::history::import(&s.ledger,&s.prefs.group,path.as_deref())?;
+        let report=serde_json::to_value(result)?;s.report=Some(report.clone());s.checked=true;
+        Ok(report)
     }
     pub fn authorized(&self,generation:u64)->bool{
         let s=self.state.lock().unwrap();s.auto&&s.generation==generation&&!s.prefs.group.is_empty()
@@ -61,12 +73,12 @@ impl Control {
         let prefs=Preferences{group,name};
         let ledger=Self::ledger(&self.base,&prefs.group,self.ledger_lock.clone())?;
         Self::save(&self.base,&prefs)?;
-        s.prefs=prefs;s.ledger=ledger;s.generation=s.generation.wrapping_add(1);
+        s.prefs=prefs;s.ledger=ledger;s.checked=false;s.report=None;s.sync_count=0;s.generation=s.generation.wrapping_add(1);
         Ok(())
     }
     pub fn toggle(&self,auto:bool,ready:bool)->Result<()>{
         let mut s=self.state.lock().unwrap();
-        ensure!(!auto||(ready&&!s.prefs.group.is_empty()),"Conecte e selecione um grupo antes de ativar");
+        ensure!(!auto||(ready&&!s.prefs.group.is_empty()&&s.checked),"Conecte, selecione um grupo e verifique o histórico antes de ativar");
         if s.auto!=auto {s.auto=auto;s.active_since=now();s.generation=s.generation.wrapping_add(1);}
         Ok(())
     }

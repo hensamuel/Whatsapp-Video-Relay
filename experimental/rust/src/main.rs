@@ -1,5 +1,6 @@
 mod panel;
 mod control;
+mod history;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use qrcode::{QrCode, render::unicode};
@@ -161,6 +162,25 @@ async fn main() -> Result<()> {
         .on_logged_out({
             let connected = connected.clone(); let panel=panel.clone();
             move |_| { let connected=connected.clone(); let panel=panel.clone(); async move { connected.store(0,Ordering::Release); panel.set_client(None); eprintln!("Sessão encerrada"); } }
+        })
+        .on_event_for(&[EventKind::HistorySync],{
+            let control=control.clone();
+            move |event,_| {let control=control.clone();async move{
+                if let Event::HistorySync(sync)=event.as_ref(){
+                    let (group,_,_,ledger)=control.snapshot();
+                    if group.is_empty(){return}
+                    let mut stream=sync.stream();
+                    let mut count=0usize;
+                    loop{
+                        match stream.next_conversation(){
+                            Ok(Some(conv))=>{if conv.id.as_str()==group{match history::synced(&ledger,&group,&conv){Ok(n)=>count+=n,Err(e)=>eprintln!("Falha no histórico sincronizado: {e}")}}}
+                            Ok(None)=>break,
+                            Err(e)=>{eprintln!("Histórico parcial: {e}");break}
+                        }
+                    }
+                    control.note_sync(&group,count);
+                }
+            }}
         })
         .on_message({
             let connected=connected.clone(); let control=control.clone();
