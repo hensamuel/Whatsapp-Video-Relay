@@ -194,7 +194,7 @@ async fn main() -> Result<()> {
                     if group.is_empty() { println!("Grupo observado: {chat}"); return }
                     if chat != group { return }
                     if s.is_from_me {
-                        if let Some(c)=ctx.message.video_message.as_option().and_then(|v|v.context_info.as_option()) {
+                        if let Some(c)=ctx.message.video_message.as_option().and_then(|v|v.context_info.as_option()).or_else(||ctx.message.document_message.as_option().filter(|d|d.mimetype.as_deref().is_some_and(|s|s.starts_with("video/"))).and_then(|d|d.context_info.as_option())) {
                             if let Some(id)=c.stanza_id.as_deref() {
                                 if !id.is_empty() && c.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group) { let _=ledger.mark_manual(id); }
                             }

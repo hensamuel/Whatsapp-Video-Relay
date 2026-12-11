@@ -200,7 +200,7 @@ mod tests{
         sql_query("INSERT INTO jobs VALUES ('false_123@g.us_ABC','123@g.us','https://fb.watch/a','sent','',1),('false_123@g.us_DEF','123@g.us','https://fb.watch/b','pending','',2),('false_123@g.us_GHI','123@g.us','https://fb.watch/c','pending','',3)").execute(&mut db).unwrap();
         sql_query("INSERT INTO replies VALUES ('123@g.us','false_123@g.us_DEF_99@lid')").execute(&mut db).unwrap();drop(db);
         let dir=d.path().join("ledger");fs::create_dir(&dir).unwrap();let ledger=Ledger{dir,lock:Arc::new(Mutex::new(()))};
-        let report=import(&ledger,"123@g.us",Some(&path)).unwrap();assert_eq!(report.jobs,3);
+        let before=fs::read(&path).unwrap();let report=import(&ledger,"123@g.us",Some(&path)).unwrap();assert_eq!(report.jobs,3);assert_eq!(fs::read(&path).unwrap(),before);
         assert_eq!(fs::read_to_string(ledger.path("ABC")).unwrap(),"sent");
         assert_eq!(fs::read_to_string(ledger.path("DEF")).unwrap(),"manual");
         assert_eq!(fs::read_to_string(ledger.path("GHI")).unwrap(),"review");

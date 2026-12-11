@@ -5,7 +5,7 @@ use serde::{Serialize,Deserialize};
 
 #[derive(Clone,Default,Serialize,Deserialize)]
 pub struct Preferences { pub group:String, #[serde(default)] pub name:String }
-struct Runtime { prefs:Preferences, auto:bool, generation:u64, active_since:i64, ledger:Arc<Ledger>, checked:bool, report:Option<serde_json::Value>, sync_count:usize }
+struct Runtime { prefs:Preferences, auto:bool, generation:u64, active_since:i64, ledger:Arc<Ledger>, checked:bool, checking:bool, report:Option<serde_json::Value>, sync_count:usize }
 pub struct Control { base:PathBuf, state:Mutex<Runtime>, ledger_lock:Arc<Mutex<()>> }
 pub fn valid_group(group:&str)->bool {
     group.split_once('@').is_some_and(|(local,server)| server=="g.us"&&!local.is_empty()&&local.len()<=64&&local.bytes().all(|b|b.is_ascii_digit()||b==b'-'))
@@ -36,7 +36,7 @@ impl Control {
         let ledger_lock=Arc::new(Mutex::new(()));
         let ledger=Self::ledger(base,&prefs.group,ledger_lock.clone())?;
         for entry in fs::read_dir(base.join("jobs"))? {let e=entry?;let name=e.file_name().to_string_lossy().into_owned();if name.len()==64&&name.bytes().all(|b|b.is_ascii_hexdigit())&&e.file_type()?.is_dir(){super::history::recover(&Ledger{dir:e.path(),lock:ledger_lock.clone()})?;}}
-        Ok(Self{base:base.to_owned(),state:Mutex::new(Runtime{prefs,auto,generation:1,active_since:now(),ledger,checked:false,report:None,sync_count:0}),ledger_lock})
+        Ok(Self{base:base.to_owned(),state:Mutex::new(Runtime{prefs,auto,generation:1,active_since:now(),ledger,checked:false,checking:false,report:None,sync_count:0}),ledger_lock})
     }
     pub fn snapshot(&self)->(String,bool,u64,Arc<Ledger>){
         let s=self.state.lock().unwrap();
@@ -45,16 +45,21 @@ impl Control {
     pub fn display(&self)->(Preferences,bool,Arc<Ledger>){
         let s=self.state.lock().unwrap();(s.prefs.clone(),s.auto,s.ledger.clone())
     }
-    pub fn history_status(&self)->serde_json::Value{let s=self.state.lock().unwrap();serde_json::json!({"checked":s.checked,"report":s.report,"sync_count":s.sync_count})}
+    pub fn history_status(&self)->serde_json::Value{let s=self.state.lock().unwrap();serde_json::json!({"checked":s.checked,"checking":s.checking,"report":s.report,"sync_count":s.sync_count})}
     pub fn note_sync(&self,group:&str,count:usize){let mut s=self.state.lock().unwrap();if s.prefs.group==group{s.sync_count=s.sync_count.saturating_add(count);}}
     pub fn check_history(&self)->Result<serde_json::Value>{
-        let mut s=self.state.lock().unwrap();
-        ensure!(!s.auto&&!s.prefs.group.is_empty(),"Pause o envio e selecione um grupo");
-        s.checked=false;s.report=None;
+        let (ledger,group)={
+            let mut s=self.state.lock().unwrap();
+            ensure!(!s.auto&&!s.checking&&!s.prefs.group.is_empty(),"Pause o envio, selecione um grupo e aguarde a verificação atual");
+            s.checked=false;s.report=None;s.checking=true;
+            (s.ledger.clone(),s.prefs.group.clone())
+        };
         let path=super::history::legacy_path();
-        let result=super::history::import(&s.ledger,&s.prefs.group,path.as_deref())?;
-        let report=serde_json::to_value(result)?;s.report=Some(report.clone());s.checked=true;
-        Ok(report)
+        let result=super::history::import(&ledger,&group,path.as_deref()).and_then(|r|Ok(serde_json::to_value(r)?));
+        let mut s=self.state.lock().unwrap();
+        s.checking=false;
+        if let Ok(report)=&result{s.report=Some(report.clone());s.checked=true;}
+        result
     }
     pub fn authorized(&self,generation:u64)->bool{
         let s=self.state.lock().unwrap();s.auto&&s.generation==generation&&!s.prefs.group.is_empty()
@@ -69,7 +74,7 @@ impl Control {
     pub fn select(&self,group:String,name:String)->Result<()>{
         ensure!(valid_group(&group),"Grupo inválido");
         let mut s=self.state.lock().unwrap();
-        ensure!(!s.auto,"Pause o envio antes de trocar de grupo");
+        ensure!(!s.auto&&!s.checking,"Pause o envio e aguarde a verificação antes de trocar de grupo");
         let prefs=Preferences{group,name};
         let ledger=Self::ledger(&self.base,&prefs.group,self.ledger_lock.clone())?;
         Self::save(&self.base,&prefs)?;
