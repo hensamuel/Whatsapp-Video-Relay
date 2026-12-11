@@ -1,12 +1,13 @@
 [package]
 name = "wvr-rust"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.95"
 
 [dependencies]
 anyhow = "1"
 fs2 = "0.4"
+log = "0.4"
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 qrcode = { version = "0.14", default-features = false }
 sha2 = "0.10"

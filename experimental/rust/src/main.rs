@@ -1,6 +1,7 @@
 mod panel;
 mod control;
 mod history;
+mod diagnostics;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use qrcode::{QrCode, render::unicode};
@@ -126,6 +127,7 @@ async fn worker(mut rx: mpsc::Receiver<Job>, control: Arc<control::Control>, scr
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
+    diagnostics::init();
     // O launcher estabelece umask 077; mantenha as sessões privadas.
     let base = if let Some(p) = env::var_os("WVR_NATIVE_DATA") { PathBuf::from(p) } else {
         let root = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(||env::var_os("HOME").map(|h|PathBuf::from(h).join(".config"))).context("HOME indisponível")?;
@@ -167,17 +169,19 @@ async fn main() -> Result<()> {
             let control=control.clone();let panel=panel.clone();
             move |event,_| {let control=control.clone();let panel=panel.clone();async move{
                 if let Event::HistorySync(sync)=event.as_ref(){
+                    eprintln!("[Histórico] Evento recebido: tipo={}, sessão presente={}",sync.sync_type(),sync.peer_data_request_session_id().is_some());
                     let (group,_,_,ledger)=control.snapshot();
                     if group.is_empty(){return}
                     let mut stream=sync.stream();
-                    let mut count=0usize;let mut partial=false;
+                    let mut count=0usize;let mut partial=false;let mut conversations=0usize;let mut matched=0usize;let mut messages=0usize;
                     loop{
                         match stream.next_conversation(){
-                            Ok(Some(conv))=>{if conv.id.as_str()==group{match history::synced(&ledger,&group,&conv){Ok(n)=>count+=n,Err(e)=>{partial=true;eprintln!("Falha no histórico sincronizado: {e}")}}}}
+                            Ok(Some(conv))=>{conversations+=1;if conv.id.as_str()==group{matched+=1;messages+=conv.messages.len();match history::synced(&ledger,&group,&conv){Ok(n)=>count+=n,Err(e)=>{partial=true;eprintln!("Falha no histórico sincronizado: {e}")}}}}
                             Ok(None)=>break,
                             Err(e)=>{partial=true;eprintln!("Histórico parcial: {e}");break}
                         }
                     }
+                    eprintln!("[Histórico] Bloco processado: conversas={conversations}, grupo={matched}, mensagens={messages}, registros={count}, parcial={partial}");
                     control.note_sync(&group,count);
                     panel.note_remote(&group,sync.peer_data_request_session_id(),count,partial);
                 }

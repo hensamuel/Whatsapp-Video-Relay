@@ -84,3 +84,6 @@ Pare o backend JavaScript antes da migração. O botão Verificar histórico imp
 
 ## Rust 0.4.1-dev
 Com o envio pausado, selecione o grupo e envie uma mensagem de texto nova pelo celular vinculado. O painel usa a mensagem observada como referência para solicitar até 100 mensagens anteriores ao celular (PDO fetch_message_history_with_id). Clique em Buscar no celular. O pedido é assíncrono; não garante que o celular responda ou entregue tudo. O painel distingue pedido enviado, resposta correlacionada e ausência de resposta após dois minutos. Mensagens antigas e links recebidos com envio pausado ficam em revisão, não são enviados automaticamente. A lista prioriza revisão e falhas. Nenhum novo processo residente.
+
+## Rust 0.4.2-dev
+Diagnóstico de histórico: registro explícito de referência, chegada do POST, pedido PDO, retorno de blocos e correlação. Execute `env WVR_HISTORY_DEBUG=1 ./experimental/run-rust.sh` para habilitar metadados de logs internos da biblioteca (sem texto de mensagens, identificadores ou conteúdo bruto). O painel mostra blocos sem correlação e erros de transporte. Nenhuma mudança na política de reenvio.

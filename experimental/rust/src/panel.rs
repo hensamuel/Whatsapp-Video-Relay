@@ -11,7 +11,7 @@ const JS: &str = include_str!("panel.js");
 struct Anchor { group:String,id:String,from_me:bool,ts:i64 }
 struct Request { group:String,id:String,started:std::time::Instant,items:usize,received:bool,partial:bool }
 #[derive(Default)]
-struct Remote { anchor:Option<Anchor>,request:Option<Request> }
+struct Remote { anchor:Option<Anchor>,request:Option<Request>,error:Option<String>,blocks:usize,unmatched:usize }
 
 #[derive(Clone)]
 pub struct Panel {
@@ -30,6 +30,7 @@ impl Panel {
     pub fn set_client(&self,client:Option<Arc<Client>>){
         *self.client.lock().unwrap()=client;
         self.groups.lock().unwrap().clear();
+        eprintln!("[Histórico] Transporte alterado; referência e consulta reiniciadas");
         *self.remote.lock().unwrap()=Remote::default();
     }
     pub fn observe_anchor(&self,group:&str,id:&str,from_me:bool,ts:i64){
@@ -38,25 +39,32 @@ impl Panel {
         let mut remote=self.remote.lock().unwrap();
         if remote.anchor.as_ref().is_none_or(|a|a.group!=group||ts>=a.ts){
             remote.anchor=Some(Anchor{group:group.to_owned(),id:id.to_owned(),from_me,ts});
+            eprintln!("[Histórico] Referência observada: própria={from_me}, idade={}s",super::now().saturating_sub(ts));
         }
     }
     fn remote_status(&self,group:&str)->Value{
         let remote=self.remote.lock().unwrap();
-        let anchor=remote.anchor.as_ref().filter(|a|a.group==group);
+        let epoch=self.connected.load(Ordering::Acquire);
+        let anchor=remote.anchor.as_ref().filter(|a|a.group==group&&epoch!=0&&a.ts>=epoch);
         let req=remote.request.as_ref().filter(|r|r.group==group);
         json!({"anchor":anchor.is_some(),"anchor_ts":anchor.map(|a|a.ts),
             "waiting":req.is_some_and(|r|!r.received&&r.started.elapsed()<Duration::from_secs(120)),
             "received":req.is_some_and(|r|r.received),"timed_out":req.is_some_and(|r|!r.received&&r.started.elapsed()>=Duration::from_secs(120)),
-            "items":req.map(|r|r.items).unwrap_or(0),"partial":req.is_some_and(|r|r.partial)})
+            "items":req.map(|r|r.items).unwrap_or(0),"partial":req.is_some_and(|r|r.partial),"blocks":remote.blocks,"unmatched":remote.unmatched,"error":remote.error})
     }
     pub fn note_remote(&self,group:&str,session:Option<&str>,count:usize,partial:bool){
-        if let Some(r)=self.remote.lock().unwrap().request.as_mut(){
+        let mut remote=self.remote.lock().unwrap();
+        remote.blocks+=1;
+        let matched=remote.request.as_mut().is_some_and(|r|{
             if r.group==group&&session==Some(r.id.as_str()){
-                r.received=true;r.items=r.items.saturating_add(count);r.partial|=partial;
-            }
-        }
+                r.received=true;r.items=r.items.saturating_add(count);r.partial|=partial;true
+            }else{false}
+        });
+        if !matched{remote.unmatched+=1;}
+        eprintln!("[Histórico] Correlação do bloco: {matched}; registros={count}");
     }
     async fn request_history(&self)->anyhow::Result<Value>{
+        eprintln!("[Histórico] POST /api/remote-history recebido");
         let (group,auto,_,_)=self.control.snapshot();
         anyhow::ensure!(!auto&&!group.is_empty(),"Pause o envio e selecione um grupo");
         let epoch=self.connected.load(Ordering::Acquire);
@@ -68,16 +76,21 @@ impl Panel {
             let mut remote=self.remote.lock().unwrap();
             anyhow::ensure!(!remote.request.as_ref().is_some_and(|r|r.started.elapsed()<Duration::from_secs(120)),"Aguarde a resposta ou o intervalo de dois minutos");
             let anchor=remote.anchor.clone().filter(|a|a.group==group&&a.ts>=epoch).ok_or_else(||anyhow::anyhow!("Envie uma mensagem de texto no grupo pelo celular vinculado, com o Rust conectado, antes de buscar"))?;
+            remote.error=None;
             remote.request=Some(Request{group:group.clone(),id:id.as_str().to_owned(),started:std::time::Instant::now(),items:0,received:false,partial:false});
             anchor
         };
+        eprintln!("[Histórico] Enviando PDO: quantidade=100, própria={}, idade={}s",anchor.from_me,super::now().saturating_sub(anchor.ts));
         let result=tokio::time::timeout(Duration::from_secs(12),client.fetch_message_history_with_id(&jid,&anchor.id,anchor.from_me,anchor.ts.saturating_mul(1000),100,&id)).await;
         match result{
-            Ok(Ok(()))=>Ok(json!({"requested":true,"count":100})),
+            Ok(Ok(()))=>{eprintln!("[Histórico] PDO enviado pelo transporte; aguardando bloco do celular");Ok(json!({"requested":true,"count":100}))},
             other=>{
                 let mut remote=self.remote.lock().unwrap();
                 if remote.request.as_ref().is_some_and(|r|r.id==id.as_str()&&!r.received){remote.request=None;}
-                match other{Ok(Err(e))=>Err(anyhow::anyhow!("Falha ao solicitar histórico: {e}")),Err(_)=>Err(anyhow::anyhow!("Tempo limite ao solicitar histórico")),Ok(Ok(()))=>unreachable!()}
+                let msg=match other{Ok(Err(_))=>"Falha no transporte PDO",Err(_)=>"Tempo limite ao solicitar histórico",Ok(Ok(()))=>unreachable!()};
+                remote.error=Some(msg.to_owned());
+                eprintln!("[Histórico] {msg}");
+                Err(anyhow::anyhow!("{msg}"))
             }
         }
     }
@@ -197,7 +210,7 @@ impl Panel {
                 let Ok(len)=get("content-length").parse::<usize>() else {return Ok(())};
                 if len>4096||header_end+len>buf.len(){return Ok(())}
                 while n<header_end+len {let read=stream.read(&mut buf[n..header_end+len]).await?;if read==0{return Ok(())}n+=read;}
-                let result=if path=="/api/groups"{self.list_groups().await}else if path=="/api/remote-history"{self.request_history().await}else if path=="/api/history"{let control=self.control.clone();match tokio::task::spawn_blocking(move||control.check_history()).await{Ok(r)=>r,Err(e)=>Err(e.into())}}else{self.settings(&buf[header_end..header_end+len])};
+                let result=if path=="/api/groups"{self.list_groups().await}else if path=="/api/remote-history"{{let result=self.request_history().await;if let Err(e)=&result{eprintln!("[Histórico] Consulta rejeitada: {e}");}result}}else if path=="/api/history"{let control=self.control.clone();match tokio::task::spawn_blocking(move||control.check_history()).await{Ok(r)=>r,Err(e)=>Err(e.into())}}else{self.settings(&buf[header_end..header_end+len])};
                 match result {Ok(v)=>("200 OK","application/json",v.to_string()),Err(e)=>("400 Bad Request","application/json",json!({"error":e.to_string()}).to_string())}
             },
             ("POST",_)=>("403 Forbidden","application/json",json!({"error":"Origem ou requisição inválida"}).to_string()),
