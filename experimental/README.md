@@ -87,3 +87,6 @@ Com o envio pausado, selecione o grupo e envie uma mensagem de texto nova pelo c
 
 ## Rust 0.4.2-dev
 Diagnóstico de histórico: registro explícito de referência, chegada do POST, pedido PDO, retorno de blocos e correlação. Execute `env WVR_HISTORY_DEBUG=1 ./experimental/run-rust.sh` para habilitar metadados de logs internos da biblioteca (sem texto de mensagens, identificadores ou conteúdo bruto). O painel mostra blocos sem correlação e erros de transporte. Nenhuma mudança na política de reenvio.
+
+## Rust 0.4.3-dev
+Experimento de compatibilidade PDO: envia timestamp em segundos por padrão, em vez de milissegundos, sem mudar quantidade, referência ou política de envio. `WVR_HISTORY_TIMESTAMP=ms` restaura o comportamento anterior. O log informa a unidade. Hipótese de compatibilidade baseada no relato Baileys #2853; a biblioteca Rust já testa o atributo privacy_sensitive para HistorySyncOnDemand. Não garante retorno do celular. Mantenha o envio de vídeos pausado durante os testes.

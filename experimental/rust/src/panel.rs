@@ -80,8 +80,13 @@ impl Panel {
             remote.request=Some(Request{group:group.clone(),id:id.as_str().to_owned(),started:std::time::Instant::now(),items:0,received:false,partial:false});
             anchor
         };
-        eprintln!("[Histórico] Enviando PDO: quantidade=100, própria={}, idade={}s",anchor.from_me,super::now().saturating_sub(anchor.ts));
-        let result=tokio::time::timeout(Duration::from_secs(12),client.fetch_message_history_with_id(&jid,&anchor.id,anchor.from_me,anchor.ts.saturating_mul(1000),100,&id)).await;
+        // A unidade do campo no protocolo é controversa: testar segundos sem
+        // alterar o restante da solicitação. Milissegundos permanecem disponíveis.
+        let millis=std::env::var("WVR_HISTORY_TIMESTAMP").as_deref()==Ok("ms");
+        let wire_ts=if millis{anchor.ts.saturating_mul(1000)}else{anchor.ts};
+        let unit=if millis{"ms"}else{"s"};
+        eprintln!("[Histórico] Enviando PDO: quantidade=100, própria={}, idade={}s, unidade={unit}",anchor.from_me,super::now().saturating_sub(anchor.ts));
+        let result=tokio::time::timeout(Duration::from_secs(12),client.fetch_message_history_with_id(&jid,&anchor.id,anchor.from_me,wire_ts,100,&id)).await;
         match result{
             Ok(Ok(()))=>{eprintln!("[Histórico] PDO enviado pelo transporte; aguardando bloco do celular");Ok(json!({"requested":true,"count":100}))},
             other=>{
