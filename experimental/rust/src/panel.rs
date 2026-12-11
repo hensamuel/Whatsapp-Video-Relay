@@ -127,6 +127,7 @@ impl Panel {
         let valid=headers.iter().filter(|(k,_)|k=="host").count()==1&&(get("host")==host||get("host")==localhost);
         let origin=format!("http://{}",get("host"));
         let write_ok=get("origin")==origin&&get("x-wvr-action")=="1"&&get("content-type")=="application/json"&&!headers.iter().any(|(k,_)|k=="transfer-encoding")&&headers.iter().filter(|(k,_)|k=="content-length").count()==1;
+        let path=if method=="GET"{path.split('?').next().unwrap_or("").to_owned()}else{path};
         let (status,mime,body)=if !valid{("403 Forbidden","text/plain","Acesso local apenas".into())}else{match (method.as_str(),path.as_str()){
             ("GET","/")=>("200 OK","text/html; charset=utf-8",HTML.into()),
             ("GET","/style.css")=>("200 OK","text/css; charset=utf-8",CSS.into()),

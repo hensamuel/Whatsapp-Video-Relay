@@ -191,7 +191,7 @@ async fn main() -> Result<()> {
                     if !(sender.ends_with("@lid")||sender.ends_with("@s.whatsapp.net")) { return }
                     let Some(link)=ctx.message.text_content().and_then(single_link) else {return};
                     let id=ctx.info.id.as_str().to_owned();
-                    if id.is_empty() || link.len()>4096 || !control.authorized(generation) || !ledger.reserve(&id) { return }
+                    if id.is_empty() || link.len()>4096 || !control.accepts(generation,ctx.info.timestamp.as_secs()) || !ledger.reserve(&id) { return }
                     if ledger.metadata(&id,&link,"").is_err(){let _=ledger.update(&id,"review");return}
                     if tx.try_send(Job{id:id.clone(),link:link.clone(),context:ctx,ledger:ledger.clone(),generation,epoch}).is_err() {
                         if ledger.transition(&id,"queued","review"){let _=ledger.metadata(&id,&link,"Fila cheia; confira manualmente.");}

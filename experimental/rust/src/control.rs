@@ -1,11 +1,11 @@
-use super::{Ledger,hash,Arc,Mutex,AtomicI64,Ordering};
+use super::{Ledger,hash,now,Arc,Mutex,AtomicI64,Ordering};
 use anyhow::{Context,Result,ensure};
 use std::{fs,path::{Path,PathBuf},env};
 use serde::{Serialize,Deserialize};
 
 #[derive(Clone,Default,Serialize,Deserialize)]
 pub struct Preferences { pub group:String, #[serde(default)] pub name:String }
-struct Runtime { prefs:Preferences, auto:bool, generation:u64, ledger:Arc<Ledger> }
+struct Runtime { prefs:Preferences, auto:bool, generation:u64, active_since:i64, ledger:Arc<Ledger> }
 pub struct Control { base:PathBuf, state:Mutex<Runtime>, ledger_lock:Arc<Mutex<()>> }
 pub fn valid_group(group:&str)->bool {
     group.split_once('@').is_some_and(|(local,server)| server=="g.us"&&!local.is_empty()&&local.len()<=64&&local.bytes().all(|b|b.is_ascii_digit()||b==b'-'))
@@ -35,7 +35,7 @@ impl Control {
         ensure!(!auto||!prefs.group.is_empty(),"Defina um grupo antes de habilitar envio");
         let ledger_lock=Arc::new(Mutex::new(()));
         let ledger=Self::ledger(base,&prefs.group,ledger_lock.clone())?;
-        Ok(Self{base:base.to_owned(),state:Mutex::new(Runtime{prefs,auto,generation:1,ledger}),ledger_lock})
+        Ok(Self{base:base.to_owned(),state:Mutex::new(Runtime{prefs,auto,generation:1,active_since:now(),ledger}),ledger_lock})
     }
     pub fn snapshot(&self)->(String,bool,u64,Arc<Ledger>){
         let s=self.state.lock().unwrap();
@@ -46,6 +46,9 @@ impl Control {
     }
     pub fn authorized(&self,generation:u64)->bool{
         let s=self.state.lock().unwrap();s.auto&&s.generation==generation&&!s.prefs.group.is_empty()
+    }
+    pub fn accepts(&self,generation:u64,timestamp:i64)->bool{
+        let s=self.state.lock().unwrap();s.auto&&s.generation==generation&&timestamp>s.active_since&&!s.prefs.group.is_empty()
     }
     pub fn begin_send(&self,generation:u64,connected:&AtomicI64,epoch:i64,ledger:&Ledger,id:&str)->bool{
         let s=self.state.lock().unwrap();
@@ -64,7 +67,7 @@ impl Control {
     pub fn toggle(&self,auto:bool,ready:bool)->Result<()>{
         let mut s=self.state.lock().unwrap();
         ensure!(!auto||(ready&&!s.prefs.group.is_empty()),"Conecte e selecione um grupo antes de ativar");
-        if s.auto!=auto {s.auto=auto;s.generation=s.generation.wrapping_add(1);}
+        if s.auto!=auto {s.auto=auto;s.active_since=now();s.generation=s.generation.wrapping_add(1);}
         Ok(())
     }
 }
