@@ -164,28 +164,29 @@ async fn main() -> Result<()> {
             move |_| { let connected=connected.clone(); let panel=panel.clone(); async move { connected.store(0,Ordering::Release); panel.set_client(None); eprintln!("Sessão encerrada"); } }
         })
         .on_event_for(&[EventKind::HistorySync],{
-            let control=control.clone();
-            move |event,_| {let control=control.clone();async move{
+            let control=control.clone();let panel=panel.clone();
+            move |event,_| {let control=control.clone();let panel=panel.clone();async move{
                 if let Event::HistorySync(sync)=event.as_ref(){
                     let (group,_,_,ledger)=control.snapshot();
                     if group.is_empty(){return}
                     let mut stream=sync.stream();
-                    let mut count=0usize;
+                    let mut count=0usize;let mut partial=false;
                     loop{
                         match stream.next_conversation(){
-                            Ok(Some(conv))=>{if conv.id.as_str()==group{match history::synced(&ledger,&group,&conv){Ok(n)=>count+=n,Err(e)=>eprintln!("Falha no histórico sincronizado: {e}")}}}
+                            Ok(Some(conv))=>{if conv.id.as_str()==group{match history::synced(&ledger,&group,&conv){Ok(n)=>count+=n,Err(e)=>{partial=true;eprintln!("Falha no histórico sincronizado: {e}")}}}}
                             Ok(None)=>break,
-                            Err(e)=>{eprintln!("Histórico parcial: {e}");break}
+                            Err(e)=>{partial=true;eprintln!("Histórico parcial: {e}");break}
                         }
                     }
                     control.note_sync(&group,count);
+                    panel.note_remote(&group,sync.peer_data_request_session_id(),count,partial);
                 }
             }}
         })
         .on_message({
-            let connected=connected.clone(); let control=control.clone();
+            let connected=connected.clone(); let control=control.clone();let panel=panel.clone();
             move |ctx| {
-                let control=control.clone(); let tx=tx.clone(); let connected=connected.clone();
+                let control=control.clone(); let tx=tx.clone(); let connected=connected.clone();let panel=panel.clone();
                 async move {
                     let s=&ctx.info.source;
                     if !s.is_group { return }
@@ -193,6 +194,7 @@ async fn main() -> Result<()> {
                     let (group,send,generation,ledger)=control.snapshot();
                     if group.is_empty() { println!("Grupo observado: {chat}"); return }
                     if chat != group { return }
+                    if ctx.message.protocol_message.as_option().is_none(){panel.observe_anchor(&chat,ctx.info.id.as_str(),s.is_from_me,ctx.info.timestamp.as_secs());}
                     if s.is_from_me {
                         if let Some(c)=ctx.message.video_message.as_option().and_then(|v|v.context_info.as_option()).or_else(||ctx.message.document_message.as_option().filter(|d|d.mimetype.as_deref().is_some_and(|s|s.starts_with("video/"))).and_then(|d|d.context_info.as_option())) {
                             if let Some(id)=c.stanza_id.as_deref() {
@@ -206,12 +208,17 @@ async fn main() -> Result<()> {
                         return
                     }
                     let epoch=connected.load(Ordering::Acquire);
-                    if !send || epoch==0 || ctx.info.timestamp.as_secs()<=epoch { return }
+                    if epoch==0 { return }
                     let sender=s.sender.to_string();
                     if !(sender.ends_with("@lid")||sender.ends_with("@s.whatsapp.net")) { return }
                     let Some(link)=ctx.message.text_content().and_then(single_link) else {return};
                     let id=ctx.info.id.as_str().to_owned();
-                    if id.is_empty() || link.len()>4096 || !control.accepts(generation,ctx.info.timestamp.as_secs()) || !ledger.reserve(&id) { return }
+                    if id.is_empty() || link.len()>4096 {return}
+                    if !send||ctx.info.timestamp.as_secs()<=epoch||!control.accepts(generation,ctx.info.timestamp.as_secs()){
+                        if let Err(e)=history::observe(&ledger,&id,&link,ctx.info.timestamp.as_secs()){eprintln!("Falha ao registrar mensagem para revisão: {e}");}
+                        return
+                    }
+                    if !ledger.reserve(&id) { return }
                     if ledger.metadata(&id,&link,"").is_err(){let _=ledger.update(&id,"review");return}
                     if tx.try_send(Job{id:id.clone(),link:link.clone(),context:ctx,ledger:ledger.clone(),generation,epoch}).is_err() {
                         if ledger.transition(&id,"queued","review"){let _=ledger.metadata(&id,&link,"Fila cheia; confira manualmente.");}

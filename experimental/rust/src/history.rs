@@ -146,6 +146,7 @@ fn cached(ledger:&Ledger,chat:&str,v:&Value)->Result<bool>{
     Ok(false)
 }
 
+pub fn observe(ledger:&Ledger,id:&str,link:&str,ts:i64)->Result<bool>{merge(ledger,id,"review",Some(link),"Recebido com envio pausado ou fora da janela de ativação; confira no WhatsApp.",Some(ts),"WhatsApp Rust")}
 pub fn synced(ledger:&Ledger,chat:&str,conv:&wa::Conversation)->Result<usize>{
     if conv.id.as_str()!=chat{return Ok(0)}
     let mut n=0;
