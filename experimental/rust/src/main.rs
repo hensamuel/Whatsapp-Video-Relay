@@ -17,7 +17,7 @@ fn live_eligible(offline:bool,epoch:i64,ts:i64)->bool{!offline&&epoch!=0&&ts>epo
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
 fn hash(id: &str) -> String { format!("{:x}", Sha256::digest(id.as_bytes())) }
 fn extract_links(text: &str) -> Vec<String> {
-    let mut found = Vec::<String>;
+    let mut found = Vec::<String>::new();
     for word in text.split_whitespace() {
         let word = word.trim_matches(|c| "<>\"'()[]{}.,!?;".contains(c));
         let Ok(u) = Url::parse(word) else { continue };
