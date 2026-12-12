@@ -163,6 +163,8 @@ fn cached(ledger:&Ledger,chat:&str,v:&Value)->Result<bool>{
     Ok(false)
 }
 
+pub fn invalidate(ledger:&Ledger,id:&str)->Result<()>{merge(ledger,id,"invalidated",None,"Mensagem alterada ou removida",None,"WhatsApp Rust")?;Ok(())}
+pub fn observe_multiple(ledger:&Ledger,id:&str,link:&str,ts:i64)->Result<bool>{merge(ledger,id,"review",Some(link),"Mensagem com vários links; revisão manual necessária.",Some(ts),"WhatsApp Rust")}
 pub fn observe(ledger:&Ledger,id:&str,link:&str,ts:i64)->Result<bool>{merge(ledger,id,"review",Some(link),"Recebido com envio pausado ou fora da janela de ativação; confira no WhatsApp.",Some(ts),"WhatsApp Rust")}
 pub fn video_reply(msg:&wa::Message)->Option<&wa::ContextInfo>{
     let msg=msg.get_base_message();

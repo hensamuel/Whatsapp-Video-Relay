@@ -55,7 +55,7 @@ impl Control {
             (s.ledger.clone(),s.prefs.group.clone())
         };
         let path=super::history::legacy_path();
-        let result=super::history::import(&ledger,&group,path.as_deref()).and_then(|r|Ok(serde_json::to_value(r)?));
+        let result=super::history::import(&ledger,&group,path.as_deref()).and_then(|r|{super::cache::reconcile(&ledger,&group,None)?;Ok(serde_json::to_value(r)?)});
         let mut s=self.state.lock().unwrap();
         s.checking=false;
         if let Ok(report)=&result{s.report=Some(report.clone());s.checked=true;}

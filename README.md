@@ -93,3 +93,9 @@ npm test
 Fluxo: experimental -> dev -> main para experimentos aprovados; dev -> main para melhorias regulares. Sessões reais nunca devem fazer parte do repositório.
 
 Referências: [Baileys](https://github.com/WhiskeySockets/Baileys), [whatsapp-web.js](https://docs.wwebjs.dev/), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [yt-dlp-threads](https://pypi.org/project/yt-dlp-threads/).
+
+### Rust v0.6.0-dev — caixa de entrada durável
+
+O grupo selecionado possui `jobs/<hash>/inbox.sqlite`, com mensagens protobuf, remetente, horário e índices de respostas/alterações. A captura de mensagens e de histórico ocorre antes da confirmação pela biblioteca. Conversas fora do grupo não são arquivadas. A reconciliação local roda a cada 60 s, prioriza respostas e alterações, preserva registros legados e valida o cache antes do envio. Mensagens antigas/offline continuam em revisão, sem disparo retroativo. A consulta ao celular usa até 50 mensagens e a referência mais antiga das últimas 50 disponíveis, com fallback para a referência legada. O retorno do celular ainda depende do WhatsApp. O ledger de trabalhos permanece compatível com versões anteriores; não há sincronização inversa com Baileys. A mídia tenta remux antes de recodificar. Testes reais de pareamento, histórico, citação e consumo são necessários antes de promover a branch.
+
+A busca ampla de 7 dias é opcional, exige envio pausado e depende do suporte do celular; a resposta ao pedido não garante que todas as mensagens chegaram. Para permitir fallback com cookies do Firefox, inicie com `WVR_COOKIES_FIREFOX=1` (opcional, desabilitado por padrão). O cache mantém até 4.000 mensagens comuns, além de links e respostas relevantes. O painel mostra total e pendentes de reconciliação.

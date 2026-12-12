@@ -3,6 +3,7 @@ mod control;
 mod history;
 mod diagnostics;
 mod recovery;
+mod cache;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use qrcode::{QrCode, render::unicode};
@@ -15,19 +16,19 @@ use whatsapp_rust::{download::MediaType, prelude::*};
 fn live_eligible(offline:bool,epoch:i64,ts:i64)->bool{!offline&&epoch!=0&&ts>epoch}
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
 fn hash(id: &str) -> String { format!("{:x}", Sha256::digest(id.as_bytes())) }
-fn single_link(text: &str) -> Option<String> {
-    let mut found = None::<String>;
+fn extract_links(text: &str) -> Vec<String> {
+    let mut found = Vec::<String>;
     for word in text.split_whitespace() {
         let word = word.trim_matches(|c| "<>\"'()[]{}.,!?;".contains(c));
         let Ok(u) = Url::parse(word) else { continue };
         if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() || u.port().is_some() { continue }
         let Some(host) = u.host_str() else { continue };
         if !["facebook.com","fb.watch","fb.com","instagram.com","instagr.am","threads.net","threads.com","tiktok.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) { continue }
-        if found.as_deref().is_some_and(|s| s != word) { return None }
-        found = Some(word.to_owned());
+        if !found.iter().any(|s|s==word){found.push(word.to_owned());}
     }
     found
 }
+fn single_link(text:&str)->Option<String>{let mut links=extract_links(text);if links.len()==1{links.pop()}else{None}}
 struct Ledger { dir: PathBuf, lock: Arc<Mutex<()>> }
 impl Ledger {
     fn path(&self, id: &str) -> PathBuf { self.dir.join(hash(id)) }
@@ -74,7 +75,11 @@ async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
     let ok = tokio::process::Command::new(script).arg(&job.link).arg(dir.path())
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .kill_on_drop(true).status().await?.success();
-    ensure!(ok, "Falha no download/conversão");
+    if !ok{
+        let stage=tokio::fs::read_to_string(dir.path().join("stage")).await.unwrap_or_default();
+        let stage=match stage.trim(){"download"=>"download do vídeo","cookies"=>"download com cookies","probe"=>"análise do vídeo","convert"=>"conversão do vídeo",_=>"preparação do vídeo"};
+        anyhow::bail!("Falha na etapa: {stage}");
+    }
     let file = dir.path().join("video.mp4");
     let len = tokio::fs::metadata(&file).await?.len();
     ensure!((1..=15728640).contains(&len), "Limite de vídeo excedido");
@@ -111,6 +116,10 @@ async fn worker(mut rx: mpsc::Receiver<Job>, control: Arc<control::Control>, scr
             if !ledger.transition(&job.id,"queued","downloading"){continue}
             match prepare(&job,&script).await {
                 Ok(message) => {
+                    if !cache::validate(ledger,&job.id,&job.link).unwrap_or(false){
+                        if ledger.transition(&job.id,"downloading","review"){let _=ledger.metadata(&job.id,&job.link,"Verificação do cache bloqueou o envio: resposta, alteração ou falha de leitura.");}
+                        continue
+                    }
                     // Lineariza a autorização com a pausa. Um envio já iniciado pode terminar.
                     if !control.begin_send(job.generation,&connected,job.epoch,ledger,&job.id) {
                         if ledger.transition(&job.id,"downloading","review"){let _=ledger.metadata(&job.id,&job.link,"Envio pausado ou conexão alterada.");}
@@ -146,7 +155,10 @@ async fn main() -> Result<()> {
     let panel_task = panel.clone().start().await?;
     let sync_task=tokio::spawn(panel.clone().automatic_history());
     let store = SqliteStore::open(base.join("session.sqlite").to_str().context("Caminho inválido")?).await?;
+    let capture=cache::Capture{control:control.clone(),connected:connected.clone()};
     let bot = Bot::builder().with_backend(store)
+        .with_inbound_durability_hook(capture.clone())
+        .with_history_sync_capture_hook(capture)
         .on_qr_code({
             let panel=panel.clone();
             move |code,_| { let panel=panel.clone(); async move {
@@ -178,6 +190,16 @@ async fn main() -> Result<()> {
                 }
             }
         })
+        .on_event_for(&[EventKind::FullHistorySyncOnDemandResponse],{
+            let panel=panel.clone();
+            move |event,_|{let panel=panel.clone();async move{
+                if let Event::FullHistorySyncOnDemandResponse(response)=event.as_ref(){
+                    let code=format!("{:?}",response.response_code);
+                    eprintln!("[Histórico] Resposta ao pedido amplo: {code}");
+                    panel.note_full_response(response.request_id.as_deref().or(response.stanza_id.as_deref()),code);
+                }
+            }}
+        })
         .on_event_for(&[EventKind::HistorySync],{
             let control=control.clone();let panel=panel.clone();
             move |event,_| {let control=control.clone();let panel=panel.clone();async move{
@@ -189,7 +211,7 @@ async fn main() -> Result<()> {
                     let mut count=0usize;let mut partial=false;let mut conversations=0usize;let mut matched=0usize;let mut messages=0usize;
                     loop{
                         match stream.next_conversation(){
-                            Ok(Some(conv))=>{conversations+=1;if conv.id.as_str()==group{matched+=1;messages+=conv.messages.len();match history::synced(&ledger,&group,&conv){Ok(n)=>count+=n,Err(e)=>{partial=true;eprintln!("Falha no histórico sincronizado: {e}")}}}}
+                            Ok(Some(conv))=>{conversations+=1;if conv.id.as_str()==group{matched+=1;messages+=conv.messages.len();match cache::capture_conversation(&ledger,&group,&conv){Ok(n)=>count+=n,Err(e)=>{partial=true;eprintln!("Falha no histórico sincronizado: {e}")}}}}
                             Ok(None)=>break,
                             Err(e)=>{partial=true;eprintln!("Histórico parcial: {e}");break}
                         }
@@ -200,50 +222,7 @@ async fn main() -> Result<()> {
                 }
             }}
         })
-        .on_message({
-            let connected=connected.clone(); let control=control.clone();let panel=panel.clone();
-            move |ctx| {
-                let control=control.clone(); let tx=tx.clone(); let connected=connected.clone();let panel=panel.clone();
-                async move {
-                    let s=&ctx.info.source;
-                    if !s.is_group { return }
-                    let chat=s.chat.to_string();
-                    let (group,send,generation,ledger)=control.snapshot();
-                    if group.is_empty() { println!("Grupo observado: {chat}"); return }
-                    if chat != group { return }
-                    let base=ctx.message.get_base_message();
-                    if base.protocol_message.as_option().is_none(){panel.observe_anchor(&chat,ctx.info.id.as_str(),s.is_from_me,ctx.info.timestamp.as_secs());}
-                    if s.is_from_me {
-                        if let Some(c)=history::video_reply(base) {
-                            if let Some(id)=c.stanza_id.as_deref() {
-                                if !id.is_empty() && c.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group) { if let Err(e)=history::record_reply(&ledger,id,c,"WhatsApp Rust"){eprintln!("Falha ao registrar resposta: {e}");} }
-                            }
-                        }
-                        return
-                    }
-                    if let Some(p)=base.protocol_message.as_option() {
-                        if let Some(id)=p.key.as_option().and_then(|k|k.id.as_deref()) { let _=ledger.update(id,"invalidated"); }
-                        return
-                    }
-                    let epoch=connected.load(Ordering::Acquire);
-                    let sender=s.sender.to_string();
-                    if !(sender.ends_with("@lid")||sender.ends_with("@s.whatsapp.net")) { return }
-                    let Some(link)=ctx.message.text_content().and_then(single_link) else {return};
-                    let id=ctx.info.id.as_str().to_owned();
-                    if id.is_empty() || link.len()>4096 {return}
-                    if let Some(text)=recovery::plain_text(&ctx.message){if let Err(e)=recovery::save_quote(&ledger,&id,&sender,text,&link){eprintln!("Falha ao guardar citação: {e}");}}
-                    if !send||!live_eligible(ctx.info.is_offline,epoch,ctx.info.timestamp.as_secs())||!control.accepts(generation,ctx.info.timestamp.as_secs()){
-                        match history::observe(&ledger,&id,&link,ctx.info.timestamp.as_secs()){Ok(true)=>eprintln!("[Histórico] Link registrado para revisão: offline={}, conexão_pronta={}",ctx.info.is_offline,epoch!=0),Ok(false)=>{},Err(e)=>eprintln!("Falha ao registrar mensagem para revisão: {e}")}
-                        return
-                    }
-                    if !ledger.reserve(&id) { return }
-                    if ledger.metadata(&id,&link,"").is_err(){let _=ledger.update(&id,"review");return}
-                    if tx.try_send(Job{id:id.clone(),link:link.clone(),client:ctx.client.clone(),target:ctx.info.source.chat.clone(),quote:ctx.build_quote_context(),ledger:ledger.clone(),generation,epoch}).is_err() {
-                        if ledger.transition(&id,"queued","review"){let _=ledger.metadata(&id,&link,"Fila cheia; confira manualmente.");}
-                    }
-                }
-            }
-        }).build().await?;
+        .build().await?;
     println!("Modo envio: {}; ciclo local: 60s",control.snapshot().1);
     let worker=tokio::spawn(worker(rx,control,script,connected.clone()));
     let mut handle=bot.spawn();
