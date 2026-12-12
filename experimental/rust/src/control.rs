@@ -71,6 +71,18 @@ impl Control {
         let s=self.state.lock().unwrap();
         s.auto&&s.generation==generation&&std::ptr::eq(s.ledger.as_ref(),ledger)&&(ledger.transition(id,"review","queued")||ledger.transition(id,"failed","queued"))
     }
+    pub fn dismiss(&self,generation:u64,ledger:&Ledger,key:&str,answered:bool)->bool{
+        let s=self.state.lock().unwrap();
+        if s.generation!=generation||!std::ptr::eq(s.ledger.as_ref(),ledger){return false}
+        let next=if answered{"manual"}else{"invalidated"};
+        if key.len()!=64||!key.bytes().all(|b|b.is_ascii_hexdigit()){return false}
+        let Ok(_guard)=ledger.lock.lock() else{return false};
+        let path=ledger.dir.join(key);
+        let Ok(old)=fs::read_to_string(&path) else{return false};
+        if !matches!(old.as_str(),"review"|"failed"|"uncertain"){return false}
+        let result=(||->Result<()>{use std::io::Write;let mut tmp=tempfile::NamedTempFile::new_in(&ledger.dir)?;tmp.write_all(next.as_bytes())?;tmp.as_file().sync_all()?;tmp.persist(path)?;Ok(())})();
+        result.is_ok()
+    }
     pub fn begin_send(&self,generation:u64,connected:&AtomicI64,epoch:i64,ledger:&Ledger,id:&str)->bool{
         let s=self.state.lock().unwrap();
         s.auto&&s.generation==generation&&epoch!=0&&connected.load(Ordering::Acquire)==epoch&&ledger.transition(id,"downloading","sending")
@@ -96,5 +108,6 @@ impl Control {
 mod tests {
     use super::*;
     #[test]fn group_validation(){assert!(valid_group("123-456@g.us"));assert!(!valid_group("123@s.whatsapp.net"));assert!(!valid_group("@g.us"));}
+    #[test]fn approval_and_dismissal(){let d=tempfile::tempdir().unwrap();let c=Control::open(d.path()).unwrap();c.select("123@g.us".into(),"Teste".into()).unwrap();let (_,_,generation,l)=c.snapshot();l.update("ABC","review").unwrap();assert!(!c.approve(generation,&l,"ABC"));{let mut s=c.state.lock().unwrap();s.checked=true;}c.toggle(true,true).unwrap();let (_,_,generation,l)=c.snapshot();assert!(c.approve(generation,&l,"ABC"));assert!(!c.approve(generation,&l,"ABC"));l.update("DEF","uncertain").unwrap();assert!(!c.approve(generation,&l,"DEF"));assert!(c.dismiss(generation,&l,&hash("DEF"),true));assert!(!c.dismiss(generation,&l,&hash("DEF"),false));assert!(!c.approve(generation,&l,"DEF"));}
     #[test]fn persistence_format(){let d=tempfile::tempdir().unwrap();let p=Preferences{group:"123@g.us".into(),name:"Teste".into()};Control::save(d.path(),&p).unwrap();let r:Preferences=serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();assert_eq!(r.group,p.group);assert_eq!(r.name,p.name);}
 }

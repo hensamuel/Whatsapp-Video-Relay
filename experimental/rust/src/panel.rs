@@ -115,6 +115,15 @@ impl Panel {
         permit.send(super::Job{id:q.id,link:q.link,client,target,quote,ledger,generation,epoch});
         Ok(json!({"queued":true}))
     }
+    fn dismiss(&self,body:&[u8])->anyhow::Result<Value>{
+        let v:Value=serde_json::from_slice(body)?;
+        let key=v["id"].as_str().ok_or_else(||anyhow::anyhow!("Registro inválido"))?;
+        let answered=v["answered"].as_bool().ok_or_else(||anyhow::anyhow!("Ação inválida"))?;
+        let (group,_,generation,ledger)=self.control.snapshot();
+        anyhow::ensure!(!group.is_empty()&&v["group"].as_str()==Some(group.as_str()),"Grupo alterado");
+        anyhow::ensure!(self.control.dismiss(generation,&ledger,key,answered),"Estado do registro mudou ou ação indisponível");
+        Ok(json!({"ok":true}))
+    }
     async fn list_groups(&self)->anyhow::Result<Value>{
         let _guard=self.list_lock.try_lock().map_err(|_|anyhow::anyhow!("Consulta já em andamento"))?;
         let epoch=self.connected.load(Ordering::Acquire);
@@ -228,11 +237,11 @@ impl Panel {
             ("GET","/app.js")=>("200 OK","text/javascript; charset=utf-8",JS.into()),
             ("GET","/api/state")=>{let panel=self.clone();match tokio::task::spawn_blocking(move||panel.state()).await{Ok(s)=>("200 OK","application/json",s),Err(_)=>("500 Internal Server Error","application/json",json!({"error":"Falha ao ler estado"}).to_string())}},
             ("GET","/qr.svg")=>match self.qr(){Some(s)=>("200 OK","image/svg+xml",s),None=>("404 Not Found","text/plain",String::new())},
-            ("POST","/api/groups" | "/api/settings" | "/api/history" | "/api/remote-history" | "/api/retry") if write_ok=>{
+            ("POST","/api/groups" | "/api/settings" | "/api/history" | "/api/remote-history" | "/api/retry" | "/api/dismiss") if write_ok=>{
                 let Ok(len)=get("content-length").parse::<usize>() else {return Ok(())};
                 if len>4096||header_end+len>buf.len(){return Ok(())}
                 while n<header_end+len {let read=stream.read(&mut buf[n..header_end+len]).await?;if read==0{return Ok(())}n+=read;}
-                let result=if path=="/api/groups"{self.list_groups().await}else if path=="/api/remote-history"{{let result=self.request_history().await;if let Err(e)=&result{eprintln!("[Histórico] Consulta rejeitada: {e}");}result}}else if path=="/api/retry"{self.retry(&buf[header_end..header_end+len])}else if path=="/api/history"{let control=self.control.clone();match tokio::task::spawn_blocking(move||control.check_history()).await{Ok(r)=>r,Err(e)=>Err(e.into())}}else{self.settings(&buf[header_end..header_end+len])};
+                let result=if path=="/api/groups"{self.list_groups().await}else if path=="/api/remote-history"{{let result=self.request_history().await;if let Err(e)=&result{eprintln!("[Histórico] Consulta rejeitada: {e}");}result}}else if path=="/api/dismiss"{self.dismiss(&buf[header_end..header_end+len])}else if path=="/api/retry"{self.retry(&buf[header_end..header_end+len])}else if path=="/api/history"{let control=self.control.clone();match tokio::task::spawn_blocking(move||control.check_history()).await{Ok(r)=>r,Err(e)=>Err(e.into())}}else{self.settings(&buf[header_end..header_end+len])};
                 match result {Ok(v)=>("200 OK","application/json",v.to_string()),Err(e)=>("400 Bad Request","application/json",json!({"error":e.to_string()}).to_string())}
             },
             ("POST",_)=>("403 Forbidden","application/json",json!({"error":"Origem ou requisição inválida"}).to_string()),

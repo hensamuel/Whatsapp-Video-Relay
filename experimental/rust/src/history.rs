@@ -212,6 +212,7 @@ mod tests{
     use super::*;
     use std::sync::{Arc,Mutex};
     #[test]fn ids(){assert_eq!(wire_id("123@g.us","false_123@g.us_ABC123_999@lid"),Some("ABC123"));assert!(wire_id("123@g.us","false_456@g.us_ABC").is_none());assert!(wire_id("123@g.us","true_123@g.us_ABC").is_none());}
+    #[test]fn cache_quote(){let d=tempfile::tempdir().unwrap();let l=Ledger{dir:d.path().to_owned(),lock:Arc::new(Mutex::new(()))};let v=json!({"key":{"remoteJid":"123@g.us","id":"ABC","fromMe":false},"participant":"999@lid","message":{"conversation":"https://fb.watch/a"}});assert!(cached(&l,"123@g.us",&v).unwrap());assert!(super::super::recovery::quote(&l,&hash("ABC")).is_some());assert_eq!(fs::read_to_string(l.path("ABC")).unwrap(),"review");}
     #[test]fn import_and_recover(){
         let d=tempfile::tempdir().unwrap();let path=d.path().join("old.sqlite");
         let mut db=SqliteConnection::establish(path.to_str().unwrap()).unwrap();
