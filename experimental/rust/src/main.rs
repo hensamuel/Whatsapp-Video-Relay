@@ -46,12 +46,8 @@ impl Ledger {
         tmp.persist(dir.join(hash(id)))?;
         Ok(())
     }
-    fn mark_manual(&self,id:&str)->Result<()> {
-        let _guard=self.lock.lock().map_err(|_|anyhow::anyhow!("Fila indisponível"))?;
-        let current=fs::read_to_string(self.path(id)).unwrap_or_default();
-        if current!="sent" && current!="invalidated" { self.write(id,"manual")?; }
-        Ok(())
-    }
+
+
     fn write(&self, id: &str, state: &str) -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         tmp.write_all(state.as_bytes())?;
@@ -59,6 +55,7 @@ impl Ledger {
         tmp.persist(self.path(id))?;
         Ok(())
     }
+    #[cfg(test)]
     fn update(&self, id: &str, state: &str) -> Result<()> {
         let _guard = self.lock.lock().map_err(|_| anyhow::anyhow!("Fila indisponível"))?;
         self.write(id,state)

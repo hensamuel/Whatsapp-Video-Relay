@@ -177,43 +177,8 @@ pub fn record_reply(ledger:&Ledger,id:&str,ctx:&wa::ContextInfo,source:&str)->Re
     merge(ledger,id,"manual",link.as_deref(),"",None,source)?;
     Ok(())
 }
-pub fn synced(ledger:&Ledger,chat:&str,conv:&wa::Conversation)->Result<usize>{
-    if conv.id.as_str()!=chat{return Ok(0)}
-    let mut n=0;
-    let mut newest:Option<super::recovery::Anchor>=None;
-    for row in &conv.messages{
-        let Some(w)=row.message.as_option() else{continue};
-        let Some(id)=w.key.id.as_deref().filter(|s|valid_id(s)) else{continue};
-        if w.key.remote_jid.as_deref().is_some_and(|j|j!=chat){continue}
-        let Some(msg)=w.message.as_option() else{continue};
-        let ts=w.message_timestamp.and_then(|t|i64::try_from(t).ok()).filter(|t|*t>0&&*t<=super::now()+300);
-        if let (Some(ts),Some(from_me))=(ts,w.key.from_me){
-            if msg.get_base_message().protocol_message.as_option().is_none()&&newest.as_ref().is_none_or(|a|ts>a.ts){
-                newest=Some(super::recovery::Anchor{group:chat.into(),id:id.into(),from_me,ts});
-            }
-        }
-        match w.key.from_me{
-            Some(true)=>{
-                let context=video_reply(msg);
-                if let Some(ctx)=context{
-                    if ctx.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==chat){
-                        if let Some(q)=ctx.stanza_id.as_deref().filter(|s|valid_id(s)){record_reply(ledger,q,ctx,"Sincronização WhatsApp")?;n+=1;}
-                    }
-                }
-            }
-            Some(false)=>{
-                if let Some(link)=msg.text_content().and_then(single_link){
-                    merge(ledger,id,"review",Some(&link),"Mensagem sincronizada: confira se já foi respondida.",ts,"Sincronização WhatsApp")?;
-                    if let (Some(text),Some(sender))=(super::recovery::plain_text(msg),w.key.participant.as_deref().filter(|s|!s.is_empty()).or(w.participant.as_deref())){super::recovery::save_quote(ledger,id,sender,text,&link)?;}
-                    n+=1;
-                }
-            }
-            _=>{}
-        }
-    }
-    if let Some(a)=newest{super::recovery::save_anchor(ledger,&a)?;}
-    Ok(n)
-}
+
+
 pub fn recover(ledger:&Ledger)->Result<usize>{
     let _g=ledger.lock.lock().map_err(|_|anyhow::anyhow!("Fila indisponível"))?;
     let mut n=0;

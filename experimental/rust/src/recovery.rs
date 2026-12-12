@@ -51,9 +51,8 @@ pub fn quote(ledger:&Ledger,key:&str)->Option<Quote>{
     if key.len()!=64||!key.bytes().all(|b|b.is_ascii_hexdigit()){return None}
     read::<Quote>(&ledger.dir.join("quotes").join(key),32768).filter(|q|q.valid()&&hash(&q.id)==key)
 }
-pub fn plain_text(msg:&wa::Message)->Option<&str>{
-    msg.text_content()
-}
+
+
 #[cfg(test)]
 mod tests{
     use super::*;

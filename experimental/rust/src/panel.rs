@@ -32,16 +32,8 @@ impl Panel {
         eprintln!("[Histórico] Transporte alterado; consulta reiniciada (referências persistentes preservadas)");
         *self.remote.lock().unwrap()=Remote::default();
     }
-    pub fn observe_anchor(&self,group:&str,id:&str,from_me:bool,ts:i64){
-        if ts<=0||ts>super::now()+300||id.is_empty()||id.len()>128||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){return}
-        let (selected,_,_,ledger)=self.control.snapshot();
-        if selected!=group{return}
-        let a=super::recovery::Anchor{group:group.into(),id:id.into(),from_me,ts};
-        match super::recovery::save_anchor(&ledger,&a){
-            Ok(true)=>eprintln!("[Histórico] Referência salva: própria={from_me}, idade={}s",super::now().saturating_sub(ts)),
-            Ok(false)=>{},Err(e)=>eprintln!("[Histórico] Falha ao salvar referência: {e}")
-        }
-    }
+
+
     fn remote_status(&self,group:&str,ledger:&super::Ledger)->Value{
         let remote=self.remote.lock().unwrap();
         let epoch=self.connected.load(Ordering::Acquire);
