@@ -149,7 +149,7 @@ fn cached(ledger:&Ledger,chat:&str,v:&Value)->Result<bool>{
             let text=m["conversation"].as_str().or_else(||m["extendedTextMessage"]["text"].as_str()).or_else(||m["videoMessage"]["caption"].as_str()).or_else(||m["imageMessage"]["caption"].as_str()).unwrap_or("");
             if let Some(link)=single_link(text){
                 merge(ledger,id,"review",Some(&link),"Mensagem antiga: confira se já foi respondida.",ts,"Histórico Baileys")?;
-                let direct=&v["message"];
+                let direct=m;
                 if let Some(text)=direct["conversation"].as_str().or_else(||direct["extendedTextMessage"]["text"].as_str()){
                     if let Some(sender)=key["participant"].as_str().or_else(||v["participant"].as_str()){
                         super::recovery::save_quote(ledger,id,sender,text,&link)?;
@@ -164,34 +164,52 @@ fn cached(ledger:&Ledger,chat:&str,v:&Value)->Result<bool>{
 }
 
 pub fn observe(ledger:&Ledger,id:&str,link:&str,ts:i64)->Result<bool>{merge(ledger,id,"review",Some(link),"Recebido com envio pausado ou fora da janela de ativação; confira no WhatsApp.",Some(ts),"WhatsApp Rust")}
+pub fn video_reply(msg:&wa::Message)->Option<&wa::ContextInfo>{
+    let msg=msg.get_base_message();
+    msg.video_message.as_option().and_then(|v|v.context_info.as_option())
+        .or_else(||msg.document_message.as_option().filter(|d|d.mimetype.as_deref().is_some_and(|s|s.starts_with("video/"))).and_then(|d|d.context_info.as_option()))
+}
+pub fn record_reply(ledger:&Ledger,id:&str,ctx:&wa::ContextInfo,source:&str)->Result<()>{
+    if !valid_id(id){return Ok(())}
+    let link=ctx.quoted_message.as_option().and_then(|m|m.text_content()).and_then(single_link);
+    merge(ledger,id,"manual",link.as_deref(),"",None,source)?;
+    Ok(())
+}
 pub fn synced(ledger:&Ledger,chat:&str,conv:&wa::Conversation)->Result<usize>{
     if conv.id.as_str()!=chat{return Ok(0)}
     let mut n=0;
+    let mut newest:Option<super::recovery::Anchor>=None;
     for row in &conv.messages{
         let Some(w)=row.message.as_option() else{continue};
         let Some(id)=w.key.id.as_deref().filter(|s|valid_id(s)) else{continue};
         if w.key.remote_jid.as_deref().is_some_and(|j|j!=chat){continue}
         let Some(msg)=w.message.as_option() else{continue};
+        let ts=w.message_timestamp.and_then(|t|i64::try_from(t).ok()).filter(|t|*t>0&&*t<=super::now()+300);
+        if let (Some(ts),Some(from_me))=(ts,w.key.from_me){
+            if msg.get_base_message().protocol_message.as_option().is_none()&&newest.as_ref().is_none_or(|a|ts>a.ts){
+                newest=Some(super::recovery::Anchor{group:chat.into(),id:id.into(),from_me,ts});
+            }
+        }
         match w.key.from_me{
             Some(true)=>{
-                let context=msg.video_message.as_option().and_then(|v|v.context_info.as_option())
-                    .or_else(||msg.document_message.as_option().filter(|d|d.mimetype.as_deref().is_some_and(|s|s.starts_with("video/"))).and_then(|d|d.context_info.as_option()));
+                let context=video_reply(msg);
                 if let Some(ctx)=context{
                     if ctx.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==chat){
-                        if let Some(q)=ctx.stanza_id.as_deref().filter(|s|valid_id(s)){merge(ledger,q,"manual",None,"",None,"Sincronização WhatsApp")?;n+=1;}
+                        if let Some(q)=ctx.stanza_id.as_deref().filter(|s|valid_id(s)){record_reply(ledger,q,ctx,"Sincronização WhatsApp")?;n+=1;}
                     }
                 }
             }
             Some(false)=>{
                 if let Some(link)=msg.text_content().and_then(single_link){
-                    merge(ledger,id,"review",Some(&link),"Mensagem sincronizada: confira se já foi respondida.",None,"Sincronização WhatsApp")?;
-                    if let (Some(text),Some(sender))=(super::recovery::plain_text(msg),w.key.participant.as_deref()){super::recovery::save_quote(ledger,id,sender,text,&link)?;}
+                    merge(ledger,id,"review",Some(&link),"Mensagem sincronizada: confira se já foi respondida.",ts,"Sincronização WhatsApp")?;
+                    if let (Some(text),Some(sender))=(super::recovery::plain_text(msg),w.key.participant.as_deref().filter(|s|!s.is_empty()).or(w.participant.as_deref())){super::recovery::save_quote(ledger,id,sender,text,&link)?;}
                     n+=1;
                 }
             }
             _=>{}
         }
     }
+    if let Some(a)=newest{super::recovery::save_anchor(ledger,&a)?;}
     Ok(n)
 }
 pub fn recover(ledger:&Ledger)->Result<usize>{
@@ -212,6 +230,14 @@ mod tests{
     use super::*;
     use std::sync::{Arc,Mutex};
     #[test]fn ids(){assert_eq!(wire_id("123@g.us","false_123@g.us_ABC123_999@lid"),Some("ABC123"));assert!(wire_id("123@g.us","false_456@g.us_ABC").is_none());assert!(wire_id("123@g.us","true_123@g.us_ABC").is_none());}
+    #[test]fn reply_recovers_missing_original(){
+        let d=tempfile::tempdir().unwrap();let l=Ledger{dir:d.path().to_owned(),lock:Arc::new(Mutex::new(()))};
+        let mut ctx=wa::ContextInfo::default();let mut msg=wa::Message::default();msg.conversation=Some("https://fb.watch/a".into());ctx.quoted_message=super::super::MessageField::some(msg);
+        record_reply(&l,"ABC",&ctx,"Teste").unwrap();
+        assert_eq!(fs::read_to_string(l.path("ABC")).unwrap(),"manual");
+        assert!(fs::read_to_string(l.dir.join("meta").join(hash("ABC"))).unwrap().contains("https://fb.watch/a"));
+        observe(&l,"ABC","https://fb.watch/a",1).unwrap();assert!(!l.reserve("ABC"));
+    }
     #[test]fn cache_quote(){let d=tempfile::tempdir().unwrap();let l=Ledger{dir:d.path().to_owned(),lock:Arc::new(Mutex::new(()))};let v=json!({"key":{"remoteJid":"123@g.us","id":"ABC","fromMe":false},"participant":"999@lid","message":{"conversation":"https://fb.watch/a"}});assert!(cached(&l,"123@g.us",&v).unwrap());assert!(super::super::recovery::quote(&l,&hash("ABC")).is_some());assert_eq!(fs::read_to_string(l.path("ABC")).unwrap(),"review");}
     #[test]fn import_and_recover(){
         let d=tempfile::tempdir().unwrap();let path=d.path().join("old.sqlite");

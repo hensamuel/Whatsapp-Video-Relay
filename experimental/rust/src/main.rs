@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use url::Url;
 use whatsapp_rust::{download::MediaType, prelude::*};
 
+fn live_eligible(offline:bool,epoch:i64,ts:i64)->bool{!offline&&epoch!=0&&ts>epoch}
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
 fn hash(id: &str) -> String { format!("{:x}", Sha256::digest(id.as_bytes())) }
 fn single_link(text: &str) -> Option<String> {
@@ -143,6 +144,7 @@ async fn main() -> Result<()> {
     let connected = Arc::new(AtomicI64::new(0));
     let panel = panel::Panel::new(control.clone(), connected.clone(),tx.clone());
     let panel_task = panel.clone().start().await?;
+    let sync_task=tokio::spawn(panel.clone().automatic_history());
     let store = SqliteStore::open(base.join("session.sqlite").to_str().context("Caminho inválido")?).await?;
     let bot = Bot::builder().with_backend(store)
         .on_qr_code({
@@ -165,6 +167,16 @@ async fn main() -> Result<()> {
         .on_logged_out({
             let connected = connected.clone(); let panel=panel.clone();
             move |_| { let connected=connected.clone(); let panel=panel.clone(); async move { connected.store(0,Ordering::Release); panel.set_client(None); eprintln!("Sessão encerrada"); } }
+        })
+        .on_event_for(&[EventKind::OfflineSyncPreview,EventKind::OfflineSyncCompleted,EventKind::OfflineSyncInterrupted],{
+            move |event,_| async move{
+                match event.as_ref(){
+                    Event::OfflineSyncPreview(e)=>eprintln!("[Offline] Fila anunciada pelo servidor: total={}, mensagens={}",e.total,e.messages),
+                    Event::OfflineSyncCompleted(e)=>eprintln!("[Offline] Entrega concluída: total={}",e.count),
+                    Event::OfflineSyncInterrupted(e)=>eprintln!("[Offline] Entrega interrompida: {}/{}",e.delivered,e.total),
+                    _=>{}
+                }
+            }
         })
         .on_event_for(&[EventKind::HistorySync],{
             let control=control.clone();let panel=panel.clone();
@@ -199,29 +211,29 @@ async fn main() -> Result<()> {
                     let (group,send,generation,ledger)=control.snapshot();
                     if group.is_empty() { println!("Grupo observado: {chat}"); return }
                     if chat != group { return }
-                    if ctx.message.protocol_message.as_option().is_none(){panel.observe_anchor(&chat,ctx.info.id.as_str(),s.is_from_me,ctx.info.timestamp.as_secs());}
+                    let base=ctx.message.get_base_message();
+                    if base.protocol_message.as_option().is_none(){panel.observe_anchor(&chat,ctx.info.id.as_str(),s.is_from_me,ctx.info.timestamp.as_secs());}
                     if s.is_from_me {
-                        if let Some(c)=ctx.message.video_message.as_option().and_then(|v|v.context_info.as_option()).or_else(||ctx.message.document_message.as_option().filter(|d|d.mimetype.as_deref().is_some_and(|s|s.starts_with("video/"))).and_then(|d|d.context_info.as_option())) {
+                        if let Some(c)=history::video_reply(base) {
                             if let Some(id)=c.stanza_id.as_deref() {
-                                if !id.is_empty() && c.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group) { let _=ledger.mark_manual(id); }
+                                if !id.is_empty() && c.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group) { if let Err(e)=history::record_reply(&ledger,id,c,"WhatsApp Rust"){eprintln!("Falha ao registrar resposta: {e}");} }
                             }
                         }
                         return
                     }
-                    if let Some(p)=ctx.message.protocol_message.as_option() {
+                    if let Some(p)=base.protocol_message.as_option() {
                         if let Some(id)=p.key.as_option().and_then(|k|k.id.as_deref()) { let _=ledger.update(id,"invalidated"); }
                         return
                     }
                     let epoch=connected.load(Ordering::Acquire);
-                    if epoch==0 { return }
                     let sender=s.sender.to_string();
                     if !(sender.ends_with("@lid")||sender.ends_with("@s.whatsapp.net")) { return }
                     let Some(link)=ctx.message.text_content().and_then(single_link) else {return};
                     let id=ctx.info.id.as_str().to_owned();
                     if id.is_empty() || link.len()>4096 {return}
                     if let Some(text)=recovery::plain_text(&ctx.message){if let Err(e)=recovery::save_quote(&ledger,&id,&sender,text,&link){eprintln!("Falha ao guardar citação: {e}");}}
-                    if !send||ctx.info.timestamp.as_secs()<=epoch||!control.accepts(generation,ctx.info.timestamp.as_secs()){
-                        if let Err(e)=history::observe(&ledger,&id,&link,ctx.info.timestamp.as_secs()){eprintln!("Falha ao registrar mensagem para revisão: {e}");}
+                    if !send||!live_eligible(ctx.info.is_offline,epoch,ctx.info.timestamp.as_secs())||!control.accepts(generation,ctx.info.timestamp.as_secs()){
+                        match history::observe(&ledger,&id,&link,ctx.info.timestamp.as_secs()){Ok(true)=>eprintln!("[Histórico] Link registrado para revisão: offline={}, conexão_pronta={}",ctx.info.is_offline,epoch!=0),Ok(false)=>{},Err(e)=>eprintln!("Falha ao registrar mensagem para revisão: {e}")}
                         return
                     }
                     if !ledger.reserve(&id) { return }
@@ -241,12 +253,14 @@ async fn main() -> Result<()> {
     }
     worker.abort();
     panel_task.abort();
+    sync_task.abort();
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn offline_never_auto_sends(){assert!(!live_eligible(true,10,20));assert!(!live_eligible(false,0,20));assert!(!live_eligible(false,10,10));assert!(live_eligible(false,10,11));}
     #[test] fn links() {
         assert_eq!(single_link("https://fb.watch/a").as_deref(),Some("https://fb.watch/a"));
         assert!(single_link("https://instagram.com.evil/a").is_none());

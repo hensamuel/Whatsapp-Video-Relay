@@ -1,4 +1,4 @@
-use super::{Ledger,hash,now,single_link,wa,MessageField,Jid};
+use super::{Ledger,hash,now,single_link,wa,MessageField,Jid,MessageExt};
 use anyhow::{Result,ensure,Context};
 use serde::{Serialize,Deserialize};
 use std::{fs,path::Path};
@@ -52,7 +52,7 @@ pub fn quote(ledger:&Ledger,key:&str)->Option<Quote>{
     read::<Quote>(&ledger.dir.join("quotes").join(key),32768).filter(|q|q.valid()&&hash(&q.id)==key)
 }
 pub fn plain_text(msg:&wa::Message)->Option<&str>{
-    msg.conversation.as_deref().or_else(||msg.extended_text_message.as_option().and_then(|t|t.text.as_deref()))
+    msg.text_content()
 }
 #[cfg(test)]
 mod tests{
