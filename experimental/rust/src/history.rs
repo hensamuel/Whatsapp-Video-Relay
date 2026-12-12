@@ -15,7 +15,7 @@ struct OldJob {
 #[derive(diesel::QueryableByName)]
 struct OldReply { #[diesel(sql_type=Text)] original:String }
 #[derive(diesel::QueryableByName)]
-struct OldHistory { #[diesel(sql_type=Text)] payload:String }
+struct OldHistory { #[diesel(sql_type=Text)] payload:String, #[diesel(sql_type=BigInt)] ts:i64 }
 #[derive(diesel::QueryableByName)]
 struct Table { #[diesel(sql_type=Text)] name:String }
 
@@ -106,15 +106,23 @@ pub fn import(ledger:&Ledger,chat:&str,path:Option<&Path>)->Result<Report>{
         let tables=sql_query("SELECT name FROM sqlite_master WHERE type='table' AND name='baileys_history'").load::<Table>(db)?;
         if tables.iter().any(|t|t.name=="baileys_history"){
             offset=0;
+            let mut newest:Option<super::recovery::Anchor>=None;
             loop{
-                let rows=sql_query("SELECT payload FROM baileys_history WHERE chat=? ORDER BY id LIMIT 16 OFFSET ?")
+                let rows=sql_query("SELECT payload,ts FROM baileys_history WHERE chat=? ORDER BY id LIMIT 16 OFFSET ?")
                     .bind::<Text,_>(chat).bind::<BigInt,_>(offset).load::<OldHistory>(db)?;
                 if rows.is_empty(){break}offset+=rows.len() as i64;
                 for row in rows{
                     let v:Value=serde_json::from_str(&row.payload)?;
                     if cached(ledger,chat,&v)?{report.cached+=1;}
+                    let k=&v["key"];
+                    if k["remoteJid"].as_str()==Some(chat)&&v["message"].is_object()&&v["message"]["protocolMessage"].is_null()&&row.ts>0&&row.ts<=super::now()+300{
+                        if let (Some(id),Some(from_me))=(k["id"].as_str().filter(|s|valid_id(s)),k["fromMe"].as_bool()){
+                            if newest.as_ref().is_none_or(|a|row.ts>a.ts){newest=Some(super::recovery::Anchor{group:chat.into(),id:id.into(),from_me,ts:row.ts});}
+                        }
+                    }
                 }
             }
+            if let Some(a)=newest{super::recovery::save_anchor(ledger,&a)?;}
         }
         Ok(report)
     })
@@ -139,7 +147,16 @@ fn cached(ledger:&Ledger,chat:&str,v:&Value)->Result<bool>{
         }
         Some(false)=>{
             let text=m["conversation"].as_str().or_else(||m["extendedTextMessage"]["text"].as_str()).or_else(||m["videoMessage"]["caption"].as_str()).or_else(||m["imageMessage"]["caption"].as_str()).unwrap_or("");
-            if let Some(link)=single_link(text){merge(ledger,id,"review",Some(&link),"Mensagem antiga: confira se já foi respondida.",ts,"Histórico Baileys")?;return Ok(true)}
+            if let Some(link)=single_link(text){
+                merge(ledger,id,"review",Some(&link),"Mensagem antiga: confira se já foi respondida.",ts,"Histórico Baileys")?;
+                let direct=&v["message"];
+                if let Some(text)=direct["conversation"].as_str().or_else(||direct["extendedTextMessage"]["text"].as_str()){
+                    if let Some(sender)=key["participant"].as_str().or_else(||v["participant"].as_str()){
+                        super::recovery::save_quote(ledger,id,sender,text,&link)?;
+                    }
+                }
+                return Ok(true)
+            }
         }
         _=>{}
     }
@@ -167,7 +184,9 @@ pub fn synced(ledger:&Ledger,chat:&str,conv:&wa::Conversation)->Result<usize>{
             }
             Some(false)=>{
                 if let Some(link)=msg.text_content().and_then(single_link){
-                    merge(ledger,id,"review",Some(&link),"Mensagem sincronizada: confira se já foi respondida.",None,"Sincronização WhatsApp")?;n+=1;
+                    merge(ledger,id,"review",Some(&link),"Mensagem sincronizada: confira se já foi respondida.",None,"Sincronização WhatsApp")?;
+                    if let (Some(text),Some(sender))=(super::recovery::plain_text(msg),w.key.participant.as_deref()){super::recovery::save_quote(ledger,id,sender,text,&link)?;}
+                    n+=1;
                 }
             }
             _=>{}

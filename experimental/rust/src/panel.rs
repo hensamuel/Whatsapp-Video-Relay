@@ -7,15 +7,14 @@ use tokio::{net::{TcpListener,TcpStream},io::{AsyncReadExt,AsyncWriteExt},task::
 const HTML: &str = include_str!("panel.html");
 const CSS: &str = include_str!("../../../public/style.css");
 const JS: &str = include_str!("panel.js");
-#[derive(Clone)]
-struct Anchor { group:String,id:String,from_me:bool,ts:i64 }
 struct Request { group:String,id:String,started:std::time::Instant,items:usize,received:bool,partial:bool }
 #[derive(Default)]
-struct Remote { anchor:Option<Anchor>,request:Option<Request>,error:Option<String>,blocks:usize,unmatched:usize }
+struct Remote { request:Option<Request>,error:Option<String>,blocks:usize,unmatched:usize }
 
 #[derive(Clone)]
 pub struct Panel {
     control: Arc<Control>,
+    tx:tokio::sync::mpsc::Sender<super::Job>,
     connected: Arc<AtomicI64>,
     client: Arc<Mutex<Option<Arc<Client>>>>,
     groups: Arc<Mutex<BTreeMap<String,String>>>,
@@ -24,30 +23,32 @@ pub struct Panel {
     qr: Arc<Mutex<Option<(std::time::Instant,String)>>>,
 }
 impl Panel {
-    pub fn new(control:Arc<Control>,connected:Arc<AtomicI64>)->Self {
-        Self{control,connected,client:Arc::new(Mutex::new(None)),groups:Arc::new(Mutex::new(BTreeMap::new())),list_lock:Arc::new(tokio::sync::Mutex::new(())),remote:Arc::new(Mutex::new(Remote::default())),qr:Arc::new(Mutex::new(None))}
+    pub fn new(control:Arc<Control>,connected:Arc<AtomicI64>,tx:tokio::sync::mpsc::Sender<super::Job>)->Self {
+        Self{control,connected,tx,client:Arc::new(Mutex::new(None)),groups:Arc::new(Mutex::new(BTreeMap::new())),list_lock:Arc::new(tokio::sync::Mutex::new(())),remote:Arc::new(Mutex::new(Remote::default())),qr:Arc::new(Mutex::new(None))}
     }
     pub fn set_client(&self,client:Option<Arc<Client>>){
         *self.client.lock().unwrap()=client;
         self.groups.lock().unwrap().clear();
-        eprintln!("[Histórico] Transporte alterado; referência e consulta reiniciadas");
+        eprintln!("[Histórico] Transporte alterado; consulta reiniciada (referências persistentes preservadas)");
         *self.remote.lock().unwrap()=Remote::default();
     }
     pub fn observe_anchor(&self,group:&str,id:&str,from_me:bool,ts:i64){
         let epoch=self.connected.load(Ordering::Acquire);
         if epoch==0||ts<epoch||ts>super::now()+300||id.is_empty()||id.len()>128||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){return}
-        let mut remote=self.remote.lock().unwrap();
-        if remote.anchor.as_ref().is_none_or(|a|a.group!=group||ts>=a.ts){
-            remote.anchor=Some(Anchor{group:group.to_owned(),id:id.to_owned(),from_me,ts});
-            eprintln!("[Histórico] Referência observada: própria={from_me}, idade={}s",super::now().saturating_sub(ts));
+        let (selected,_,_,ledger)=self.control.snapshot();
+        if selected!=group{return}
+        let a=super::recovery::Anchor{group:group.into(),id:id.into(),from_me,ts};
+        match super::recovery::save_anchor(&ledger,&a){
+            Ok(true)=>eprintln!("[Histórico] Referência salva: própria={from_me}, idade={}s",super::now().saturating_sub(ts)),
+            Ok(false)=>{},Err(e)=>eprintln!("[Histórico] Falha ao salvar referência: {e}")
         }
     }
-    fn remote_status(&self,group:&str)->Value{
+    fn remote_status(&self,group:&str,ledger:&super::Ledger)->Value{
         let remote=self.remote.lock().unwrap();
         let epoch=self.connected.load(Ordering::Acquire);
-        let anchor=remote.anchor.as_ref().filter(|a|a.group==group&&epoch!=0&&a.ts>=epoch);
+        let anchor=super::recovery::anchor(ledger,group).filter(|_|epoch!=0);
         let req=remote.request.as_ref().filter(|r|r.group==group);
-        json!({"anchor":anchor.is_some(),"anchor_ts":anchor.map(|a|a.ts),
+        json!({"anchor":anchor.is_some(),"anchor_ts":anchor.as_ref().map(|a|a.ts),
             "waiting":req.is_some_and(|r|!r.received&&r.started.elapsed()<Duration::from_secs(120)),
             "received":req.is_some_and(|r|r.received),"timed_out":req.is_some_and(|r|!r.received&&r.started.elapsed()>=Duration::from_secs(120)),
             "items":req.map(|r|r.items).unwrap_or(0),"partial":req.is_some_and(|r|r.partial),"blocks":remote.blocks,"unmatched":remote.unmatched,"error":remote.error})
@@ -65,7 +66,7 @@ impl Panel {
     }
     async fn request_history(&self)->anyhow::Result<Value>{
         eprintln!("[Histórico] POST /api/remote-history recebido");
-        let (group,auto,_,_)=self.control.snapshot();
+        let (group,auto,_,ledger)=self.control.snapshot();
         anyhow::ensure!(!auto&&!group.is_empty(),"Pause o envio e selecione um grupo");
         let epoch=self.connected.load(Ordering::Acquire);
         anyhow::ensure!(epoch!=0,"WhatsApp desconectado");
@@ -75,7 +76,7 @@ impl Panel {
         let anchor={
             let mut remote=self.remote.lock().unwrap();
             anyhow::ensure!(!remote.request.as_ref().is_some_and(|r|r.started.elapsed()<Duration::from_secs(120)),"Aguarde a resposta ou o intervalo de dois minutos");
-            let anchor=remote.anchor.clone().filter(|a|a.group==group&&a.ts>=epoch).ok_or_else(||anyhow::anyhow!("Envie uma mensagem de texto no grupo pelo celular vinculado, com o Rust conectado, antes de buscar"))?;
+            let anchor=super::recovery::anchor(&ledger,&group).ok_or_else(||anyhow::anyhow!("Importe o histórico local ou envie uma mensagem de referência no grupo"))?;
             remote.error=None;
             remote.request=Some(Request{group:group.clone(),id:id.as_str().to_owned(),started:std::time::Instant::now(),items:0,received:false,partial:false});
             anchor
@@ -98,6 +99,21 @@ impl Panel {
                 Err(anyhow::anyhow!("{msg}"))
             }
         }
+    }
+    fn retry(&self,body:&[u8])->anyhow::Result<Value>{
+        let v:Value=serde_json::from_slice(body)?;
+        let key=v["id"].as_str().ok_or_else(||anyhow::anyhow!("Registro inválido"))?;
+        let (group,auto,generation,ledger)=self.control.snapshot();
+        anyhow::ensure!(auto&&v["group"].as_str()==Some(group.as_str()),"Ative o envio no grupo correto antes de aprovar");
+        let epoch=self.connected.load(Ordering::Acquire);anyhow::ensure!(epoch!=0,"WhatsApp desconectado");
+        let client=self.client.lock().unwrap().clone().ok_or_else(||anyhow::anyhow!("Cliente indisponível"))?;
+        let target:Jid=group.parse().map_err(|_|anyhow::anyhow!("Grupo inválido"))?;
+        let q=super::recovery::quote(&ledger,key).ok_or_else(||anyhow::anyhow!("Citação original indisponível"))?;
+        let permit=self.tx.try_reserve().map_err(|_|anyhow::anyhow!("Fila cheia ou indisponível"))?;
+        anyhow::ensure!(self.control.approve(generation,&ledger,&q.id),"Registro já respondido, incerto, invalidado ou autorização alterada");
+        let quote=q.context();
+        permit.send(super::Job{id:q.id,link:q.link,client,target,quote,ledger,generation,epoch});
+        Ok(json!({"queued":true}))
     }
     async fn list_groups(&self)->anyhow::Result<Value>{
         let _guard=self.list_lock.try_lock().map_err(|_|anyhow::anyhow!("Consulta já em andamento"))?;
@@ -146,14 +162,15 @@ impl Panel {
         anyhow::ensure!(port!=0,"Porta do painel inválida");
         let listener=TcpListener::bind(("127.0.0.1",port)).await?;
         println!("Painel Rust: http://127.0.0.1:{port}");
-        let permits=Arc::new(tokio::sync::Semaphore::new(4));
+        let permits=Arc::new(tokio::sync::Semaphore::new(8));
         Ok(tokio::spawn(async move{
-            while let Ok((stream,_))=listener.accept().await{
-                let Ok(permit)=permits.clone().try_acquire_owned() else {continue};
+            loop{
+                let Ok(permit)=permits.clone().acquire_owned().await else {break};
+                let (stream,_)=match listener.accept().await{Ok(s)=>s,Err(e)=>{eprintln!("[Painel] Falha ao aceitar conexão: {e}");tokio::time::sleep(Duration::from_millis(100)).await;continue}};
                 let panel=self.clone();
                 tokio::spawn(async move{
                     let _permit=permit;
-                    let _=tokio::time::timeout(Duration::from_secs(16),panel.serve(stream,port)).await;
+                    match tokio::time::timeout(Duration::from_secs(30),panel.serve(stream,port)).await{Ok(Ok(()))=>{},Ok(Err(e))=>eprintln!("[Painel] Erro HTTP: {e}"),Err(_)=>eprintln!("[Painel] Tempo limite HTTP")}
                 });
             }
         }))
@@ -181,9 +198,9 @@ impl Panel {
         let jobs=recent.iter().map(|(time,id,state)|{
             let path=ledger.dir.join("meta").join(id);
             let meta=std::fs::metadata(&path).ok().filter(|m|m.len()<=16384).and_then(|_|std::fs::read(path).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
-            json!({"id":&id[..12],"status":state,"url":meta["url"],"error":meta["error"],"ts":meta["ts"].as_i64().or_else(||time.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs() as i64)),"source":meta["source"]})
+            json!({"id":&id[..12],"key":id,"retryable":matches!(*state,"review"|"failed")&&super::recovery::quote(&ledger,id).is_some(),"status":state,"url":meta["url"],"error":meta["error"],"ts":meta["ts"].as_i64().or_else(||time.and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs() as i64)),"source":meta["source"]})
         }).collect::<Vec<_>>();
-        json!({"ready":self.connected.load(Ordering::Acquire)!=0,"qr":self.qr().is_some(),"group":prefs.group,"name":prefs.name,"auto":auto,"counts":counts,"jobs":jobs,"history":self.control.history_status(),"remote":self.remote_status(&prefs.group)}).to_string()
+        json!({"ready":self.connected.load(Ordering::Acquire)!=0,"qr":self.qr().is_some(),"group":prefs.group,"name":prefs.name,"auto":auto,"counts":counts,"jobs":jobs,"history":self.control.history_status(),"remote":self.remote_status(&prefs.group,&ledger)}).to_string()
     }
     async fn serve(&self,mut stream:TcpStream,port:u16)->std::io::Result<()>{
         let mut buf=[0u8;8192];let mut n=0;
@@ -209,13 +226,13 @@ impl Panel {
             ("GET","/")=>("200 OK","text/html; charset=utf-8",HTML.into()),
             ("GET","/style.css")=>("200 OK","text/css; charset=utf-8",CSS.into()),
             ("GET","/app.js")=>("200 OK","text/javascript; charset=utf-8",JS.into()),
-            ("GET","/api/state")=>("200 OK","application/json",self.state()),
+            ("GET","/api/state")=>{let panel=self.clone();match tokio::task::spawn_blocking(move||panel.state()).await{Ok(s)=>("200 OK","application/json",s),Err(_)=>("500 Internal Server Error","application/json",json!({"error":"Falha ao ler estado"}).to_string())}},
             ("GET","/qr.svg")=>match self.qr(){Some(s)=>("200 OK","image/svg+xml",s),None=>("404 Not Found","text/plain",String::new())},
-            ("POST","/api/groups" | "/api/settings" | "/api/history" | "/api/remote-history") if write_ok=>{
+            ("POST","/api/groups" | "/api/settings" | "/api/history" | "/api/remote-history" | "/api/retry") if write_ok=>{
                 let Ok(len)=get("content-length").parse::<usize>() else {return Ok(())};
                 if len>4096||header_end+len>buf.len(){return Ok(())}
                 while n<header_end+len {let read=stream.read(&mut buf[n..header_end+len]).await?;if read==0{return Ok(())}n+=read;}
-                let result=if path=="/api/groups"{self.list_groups().await}else if path=="/api/remote-history"{{let result=self.request_history().await;if let Err(e)=&result{eprintln!("[Histórico] Consulta rejeitada: {e}");}result}}else if path=="/api/history"{let control=self.control.clone();match tokio::task::spawn_blocking(move||control.check_history()).await{Ok(r)=>r,Err(e)=>Err(e.into())}}else{self.settings(&buf[header_end..header_end+len])};
+                let result=if path=="/api/groups"{self.list_groups().await}else if path=="/api/remote-history"{{let result=self.request_history().await;if let Err(e)=&result{eprintln!("[Histórico] Consulta rejeitada: {e}");}result}}else if path=="/api/retry"{self.retry(&buf[header_end..header_end+len])}else if path=="/api/history"{let control=self.control.clone();match tokio::task::spawn_blocking(move||control.check_history()).await{Ok(r)=>r,Err(e)=>Err(e.into())}}else{self.settings(&buf[header_end..header_end+len])};
                 match result {Ok(v)=>("200 OK","application/json",v.to_string()),Err(e)=>("400 Bad Request","application/json",json!({"error":e.to_string()}).to_string())}
             },
             ("POST",_)=>("403 Forbidden","application/json",json!({"error":"Origem ou requisição inválida"}).to_string()),

@@ -67,6 +67,10 @@ impl Control {
     pub fn accepts(&self,generation:u64,timestamp:i64)->bool{
         let s=self.state.lock().unwrap();s.auto&&s.generation==generation&&timestamp>s.active_since&&!s.prefs.group.is_empty()
     }
+    pub fn approve(&self,generation:u64,ledger:&Ledger,id:&str)->bool{
+        let s=self.state.lock().unwrap();
+        s.auto&&s.generation==generation&&std::ptr::eq(s.ledger.as_ref(),ledger)&&(ledger.transition(id,"review","queued")||ledger.transition(id,"failed","queued"))
+    }
     pub fn begin_send(&self,generation:u64,connected:&AtomicI64,epoch:i64,ledger:&Ledger,id:&str)->bool{
         let s=self.state.lock().unwrap();
         s.auto&&s.generation==generation&&epoch!=0&&connected.load(Ordering::Acquire)==epoch&&ledger.transition(id,"downloading","sending")

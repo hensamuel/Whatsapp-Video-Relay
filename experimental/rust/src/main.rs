@@ -2,6 +2,7 @@ mod panel;
 mod control;
 mod history;
 mod diagnostics;
+mod recovery;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use qrcode::{QrCode, render::unicode};
@@ -65,7 +66,7 @@ impl Ledger {
         fs::read_to_string(self.path(id)).is_ok_and(|s| s == old) && self.write(id,next).is_ok()
     }
 }
-struct Job { id: String, link: String, context: MessageContext, ledger: Arc<Ledger>, generation:u64, epoch:i64 }
+struct Job { id: String, link: String, client: Arc<Client>, target:Jid, quote:wa::ContextInfo, ledger: Arc<Ledger>, generation:u64, epoch:i64 }
 
 async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
     let dir = tempfile::tempdir()?;
@@ -77,7 +78,7 @@ async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
     let len = tokio::fs::metadata(&file).await?.len();
     ensure!((1..=15728640).contains(&len), "Limite de vídeo excedido");
     let data = tokio::fs::read(file).await?;
-    let upload = job.context.client.upload(data, MediaType::Video, Default::default()).await?;
+    let upload = job.client.upload(data, MediaType::Video, Default::default()).await?;
     let mut video = wa::message::VideoMessage::default();
     video.url = Some(upload.url);
     video.direct_path = Some(upload.direct_path);
@@ -86,7 +87,7 @@ async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
     video.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
     video.file_length = Some(upload.file_length);
     video.mimetype = Some("video/mp4".to_owned());
-    video.context_info = MessageField::some(job.context.build_quote_context());
+    video.context_info = MessageField::some(job.quote.clone());
     let mut message = wa::Message::default();
     message.video_message = MessageField::some(video);
     Ok(message)
@@ -114,7 +115,7 @@ async fn worker(mut rx: mpsc::Receiver<Job>, control: Arc<control::Control>, scr
                         if ledger.transition(&job.id,"downloading","review"){let _=ledger.metadata(&job.id,&job.link,"Envio pausado ou conexão alterada.");}
                         continue
                     }
-                    match job.context.send_message(message).await {
+                    match job.client.send_message(job.target.clone(),message).await {
                         Ok(_) => {ledger.transition(&job.id,"sending","sent"); println!("Vídeo enviado com citação");}
                         Err(_) => {if ledger.transition(&job.id,"sending","uncertain"){let _=ledger.metadata(&job.id,&job.link,"Falha ou confirmação de envio ausente; confira no WhatsApp.");} }
                     }
@@ -140,7 +141,7 @@ async fn main() -> Result<()> {
     let script = fs::canonicalize(env::var_os("WVR_MEDIA_SCRIPT").map(PathBuf::from).unwrap_or_else(||PathBuf::from("../shared/media.sh")))?;
     let (tx,rx) = mpsc::channel::<Job>(32);
     let connected = Arc::new(AtomicI64::new(0));
-    let panel = panel::Panel::new(control.clone(), connected.clone());
+    let panel = panel::Panel::new(control.clone(), connected.clone(),tx.clone());
     let panel_task = panel.clone().start().await?;
     let store = SqliteStore::open(base.join("session.sqlite").to_str().context("Caminho inválido")?).await?;
     let bot = Bot::builder().with_backend(store)
@@ -218,13 +219,14 @@ async fn main() -> Result<()> {
                     let Some(link)=ctx.message.text_content().and_then(single_link) else {return};
                     let id=ctx.info.id.as_str().to_owned();
                     if id.is_empty() || link.len()>4096 {return}
+                    if let Some(text)=recovery::plain_text(&ctx.message){if let Err(e)=recovery::save_quote(&ledger,&id,&sender,text,&link){eprintln!("Falha ao guardar citação: {e}");}}
                     if !send||ctx.info.timestamp.as_secs()<=epoch||!control.accepts(generation,ctx.info.timestamp.as_secs()){
                         if let Err(e)=history::observe(&ledger,&id,&link,ctx.info.timestamp.as_secs()){eprintln!("Falha ao registrar mensagem para revisão: {e}");}
                         return
                     }
                     if !ledger.reserve(&id) { return }
                     if ledger.metadata(&id,&link,"").is_err(){let _=ledger.update(&id,"review");return}
-                    if tx.try_send(Job{id:id.clone(),link:link.clone(),context:ctx,ledger:ledger.clone(),generation,epoch}).is_err() {
+                    if tx.try_send(Job{id:id.clone(),link:link.clone(),client:ctx.client.clone(),target:ctx.info.source.chat.clone(),quote:ctx.build_quote_context(),ledger:ledger.clone(),generation,epoch}).is_err() {
                         if ledger.transition(&id,"queued","review"){let _=ledger.metadata(&id,&link,"Fila cheia; confira manualmente.");}
                     }
                 }
