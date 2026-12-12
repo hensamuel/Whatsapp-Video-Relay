@@ -4,7 +4,7 @@ use std::{fs,path::{Path,PathBuf},env};
 use serde::{Serialize,Deserialize};
 
 #[derive(Clone,Default,Serialize,Deserialize)]
-pub struct Preferences { pub group:String, #[serde(default)] pub name:String }
+pub struct Preferences { pub group:String, #[serde(default)] pub name:String, #[serde(default)] pub auto:bool }
 struct Runtime { prefs:Preferences, auto:bool, generation:u64, active_since:i64, ledger:Arc<Ledger>, checked:bool, checking:bool, report:Option<serde_json::Value>, sync_count:usize }
 pub struct Control { base:PathBuf, state:Mutex<Runtime>, ledger_lock:Arc<Mutex<()>> }
 pub fn valid_group(group:&str)->bool {
@@ -29,7 +29,7 @@ impl Control {
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Preferences::default(),
             Err(e)=>return Err(e.into()),
         };
-        if let Ok(group)=env::var("WVR_GROUP"){if prefs.group!=group{prefs=Preferences{group,name:String::new()};}}
+        if let Ok(group)=env::var("WVR_GROUP"){if prefs.group!=group{prefs=Preferences{group,name:String::new(),auto:false};}}
         ensure!(prefs.group.is_empty()||valid_group(&prefs.group),"Grupo inválido");
         let auto=false;
         if env::var("WVR_SEND").as_deref()==Ok("1"){eprintln!("Ativação pelo terminal desabilitada nesta versão; verifique o histórico pelo painel.");}
@@ -61,6 +61,11 @@ impl Control {
         if let Ok(report)=&result{s.report=Some(report.clone());s.checked=true;}
         result
     }
+    pub fn restore(&self,ready:bool)->Result<()> {
+        let mut s=self.state.lock().unwrap();
+        if ready&&s.checked&&s.prefs.auto&&!s.auto&&!s.prefs.group.is_empty(){s.auto=true;s.active_since=now();s.generation=s.generation.wrapping_add(1);}
+        Ok(())
+    }
     pub fn authorized(&self,generation:u64)->bool{
         let s=self.state.lock().unwrap();s.auto&&s.generation==generation&&!s.prefs.group.is_empty()
     }
@@ -91,7 +96,7 @@ impl Control {
         ensure!(valid_group(&group),"Grupo inválido");
         let mut s=self.state.lock().unwrap();
         ensure!(!s.auto&&!s.checking,"Pause o envio e aguarde a verificação antes de trocar de grupo");
-        let prefs=Preferences{group,name};
+        let prefs=Preferences{group,name,auto:false};
         let ledger=Self::ledger(&self.base,&prefs.group,self.ledger_lock.clone())?;
         Self::save(&self.base,&prefs)?;
         s.prefs=prefs;s.ledger=ledger;s.checked=false;s.report=None;s.sync_count=0;s.generation=s.generation.wrapping_add(1);
@@ -100,6 +105,7 @@ impl Control {
     pub fn toggle(&self,auto:bool,ready:bool)->Result<()>{
         let mut s=self.state.lock().unwrap();
         ensure!(!auto||(ready&&!s.prefs.group.is_empty()&&s.checked),"Conecte, selecione um grupo e verifique o histórico antes de ativar");
+        let mut prefs=s.prefs.clone();prefs.auto=auto;Self::save(&self.base,&prefs)?;s.prefs=prefs;
         if s.auto!=auto {s.auto=auto;s.active_since=now();s.generation=s.generation.wrapping_add(1);}
         Ok(())
     }
@@ -109,5 +115,5 @@ mod tests {
     use super::*;
     #[test]fn group_validation(){assert!(valid_group("123-456@g.us"));assert!(!valid_group("123@s.whatsapp.net"));assert!(!valid_group("@g.us"));}
     #[test]fn approval_and_dismissal(){let d=tempfile::tempdir().unwrap();let c=Control::open(d.path()).unwrap();c.select("123@g.us".into(),"Teste".into()).unwrap();let (_,_,generation,l)=c.snapshot();l.update("ABC","review").unwrap();assert!(!c.approve(generation,&l,"ABC"));{let mut s=c.state.lock().unwrap();s.checked=true;}c.toggle(true,true).unwrap();let (_,_,generation,l)=c.snapshot();assert!(c.approve(generation,&l,"ABC"));assert!(!c.approve(generation,&l,"ABC"));l.update("DEF","uncertain").unwrap();assert!(!c.approve(generation,&l,"DEF"));assert!(c.dismiss(generation,&l,&hash("DEF"),true));assert!(!c.dismiss(generation,&l,&hash("DEF"),false));assert!(!c.approve(generation,&l,"DEF"));}
-    #[test]fn persistence_format(){let d=tempfile::tempdir().unwrap();let p=Preferences{group:"123@g.us".into(),name:"Teste".into()};Control::save(d.path(),&p).unwrap();let r:Preferences=serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();assert_eq!(r.group,p.group);assert_eq!(r.name,p.name);}
+    #[test]fn persistence_format(){let d=tempfile::tempdir().unwrap();let p=Preferences{group:"123@g.us".into(),name:"Teste".into(),auto:true};Control::save(d.path(),&p).unwrap();let r:Preferences=serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();assert_eq!(r.group,p.group);assert_eq!(r.name,p.name);assert!(r.auto);}
 }

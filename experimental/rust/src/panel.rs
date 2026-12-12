@@ -74,7 +74,14 @@ impl Panel {
         tokio::time::sleep(Duration::from_secs(15)).await;
         loop{
             let panel=self.clone();
-            match tokio::task::spawn_blocking(move||panel.reconcile()).await{
+            match tokio::task::spawn_blocking(move||{
+                let (group,auto,_,_)=panel.control.snapshot();
+                if !group.is_empty()&&!auto&&panel.control.history_status()["checked"]!=true {
+                    panel.control.check_history()?;
+                }
+                panel.control.restore(panel.connected.load(Ordering::Acquire)!=0)?;
+                panel.reconcile()
+            }).await{
                 Ok(Ok(_))=>{},Ok(Err(e))=>eprintln!("[Cache] Falha na reconciliação: {e}"),Err(e)=>eprintln!("[Cache] Tarefa interrompida: {e}")
             }
             let _=self.request_history(true,false).await;
@@ -176,7 +183,6 @@ impl Panel {
             self.control.select(group.to_owned(),name)?;
             if old!=group{*self.remote.lock().unwrap()=Remote::default();}
         }else if let Some(auto)=v.get("auto").and_then(Value::as_bool){
-            if auto {anyhow::ensure!(self.groups.lock().unwrap().contains_key(&self.control.snapshot().0),"Liste os grupos para confirmar a participação antes de ativar");}
             self.control.toggle(auto,self.connected.load(Ordering::Acquire)!=0)?;
         }else{anyhow::bail!("Configuração não suportada")}
         Ok(json!({"ok":true}))
