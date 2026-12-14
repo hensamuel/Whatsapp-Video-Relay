@@ -8,11 +8,11 @@ cd -- "$dir"
 yt=${WVR_YTDLP:-yt-dlp}
 args=(--ignore-config --no-playlist --no-progress --no-warnings --socket-timeout 25 --retries 2 --max-filesize 300M -f 'bv*[height<=1080]+ba/b[height<=1080]/b' --merge-output-format mp4 -o 'source.%(ext)s')
 printf download > stage
-if ! timeout 240 "$yt" "${args[@]}" -- "$url" >/dev/null; then
+if ! timeout 240 "$yt" "${args[@]}" -- "$url" >/dev/null 2>download.log; then
   [[ ${WVR_COOKIES_FIREFOX:-0} == 1 ]] || exit 1
   printf cookies > stage
   rm -f -- source.*
-  timeout 240 "$yt" "${args[@]}" --cookies-from-browser firefox -- "$url" >/dev/null
+  timeout 240 "$yt" "${args[@]}" --cookies-from-browser firefox -- "$url" >/dev/null 2>>download.log
 fi
 printf probe > stage
 shopt -s nullglob

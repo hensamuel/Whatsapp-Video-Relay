@@ -66,15 +66,22 @@ impl Ledger {
 }
 struct Job { id: String, link: String, client: Arc<Client>, target:Jid, quote:wa::ContextInfo, ledger: Arc<Ledger>, generation:u64, epoch:i64 }
 
-async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
+async fn prepare(job: &Job, script: &Path) -> Result<Option<wa::Message>> {
     let dir = tempfile::tempdir()?;
     let ok = tokio::process::Command::new(script).arg(&job.link).arg(dir.path())
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .kill_on_drop(true).status().await?.success();
     if !ok{
+        let fallback=script.with_file_name("media-photo.sh");
+        let result=tokio::process::Command::new("bash").arg(fallback).arg(&job.link).arg(dir.path())
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .kill_on_drop(true).status().await?;
+        if result.code()==Some(20){return Ok(None)}
+        if !result.success(){
         let stage=tokio::fs::read_to_string(dir.path().join("stage")).await.unwrap_or_default();
         let stage=match stage.trim(){"download"=>"download do vídeo","cookies"=>"download com cookies","probe"=>"análise do vídeo","convert"=>"conversão do vídeo",_=>"preparação do vídeo"};
         anyhow::bail!("Falha na etapa: {stage}");
+        }
     }
     let file = dir.path().join("video.mp4");
     let len = tokio::fs::metadata(&file).await?.len();
@@ -92,7 +99,7 @@ async fn prepare(job: &Job, script: &Path) -> Result<wa::Message> {
     video.context_info = MessageField::some(job.quote.clone());
     let mut message = wa::Message::default();
     message.video_message = MessageField::some(video);
-    Ok(message)
+    Ok(Some(message))
 }
 
 async fn worker(mut rx: mpsc::Receiver<Job>, control: Arc<control::Control>, script: PathBuf, connected: Arc<AtomicI64>) {
@@ -111,7 +118,8 @@ async fn worker(mut rx: mpsc::Receiver<Job>, control: Arc<control::Control>, scr
             }
             if !ledger.transition(&job.id,"queued","downloading"){continue}
             match prepare(&job,&script).await {
-                Ok(message) => {
+                Ok(None) => {if ledger.transition(&job.id,"downloading","image"){let _=ledger.metadata(&job.id,&job.link,"Post de imagem: não foi possível obter imagem e música juntas.");} }
+                Ok(Some(message)) => {
                     if !cache::validate(ledger,&job.id,&job.link).unwrap_or(false){
                         if ledger.transition(&job.id,"downloading","review"){let _=ledger.metadata(&job.id,&job.link,"Verificação do cache bloqueou o envio: resposta, alteração ou falha de leitura.");}
                         continue

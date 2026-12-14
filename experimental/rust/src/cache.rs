@@ -143,6 +143,22 @@ pub struct Auto<'a>{pub control:&'a Control,pub client:Arc<Client>,pub tx:&'a mp
 /// Processa respostas e alterações antes dos links. O registro só sai da
 /// caixa de entrada depois de projetado no ledger; uma queda permite replay.
 static RECONCILE:std::sync::Mutex<()>=std::sync::Mutex::new(());
+pub fn reopen_recent(ledger:&Ledger,token:i64,since:i64)->Result<usize>{
+    let _serial=RECONCILE.lock().map_err(|_|anyhow::anyhow!("Reconciliação indisponível"))?;
+    let mut db=open(ledger)?;
+    let rows=sql_query("SELECT seq,id,sender,own,ts,epoch,payload FROM inbox WHERE own=0 AND relevant=1 AND ts>=? AND ts<=? ORDER BY ts DESC,seq DESC LIMIT 256")
+        .bind::<BigInt,_>(since).bind::<BigInt,_>(super::now()+300).load::<Row>(&mut db)?;
+    let mut count=0;
+    for row in rows{
+        if !valid_sender(&row.sender)||blocked(&mut db,&row.id)?||body(&decode(&row)?).and_then(super::single_link).is_none(){continue}
+        let state=std::fs::read_to_string(ledger.path(&row.id)).unwrap_or_default();
+        if !matches!(state.as_str(),""|"review"){continue}
+        if row.epoch==token&&row.epoch<0{continue}
+        sql_query("UPDATE inbox SET epoch=?,processed=0 WHERE seq=?").bind::<BigInt,_>(token).bind::<BigInt,_>(row.seq).execute(&mut db)?;
+        count+=1;
+    }
+    Ok(count)
+}
 pub fn reconcile(ledger:&Arc<Ledger>,group:&str,auto:Option<Auto<'_>>)->Result<usize>{
     let _serial=RECONCILE.lock().map_err(|_|anyhow::anyhow!("Reconciliação indisponível"))?;
     if group.is_empty(){return Ok(0)}

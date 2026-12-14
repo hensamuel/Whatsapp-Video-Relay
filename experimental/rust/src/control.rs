@@ -32,7 +32,7 @@ impl Control {
         };
         if let Ok(group)=env::var("WVR_GROUP"){if prefs.group!=group{prefs=Preferences{group,name:String::new(),auto:false,auto_since:0,auto_token:0};}}
         ensure!(prefs.group.is_empty()||valid_group(&prefs.group),"Grupo inválido");
-        if prefs.auto&&(prefs.auto_since<=0||prefs.auto_token<=0) {prefs.auto_since=now();prefs.auto_token=Self::new_token();Self::save(base,&prefs)?;}
+        if prefs.auto&&(prefs.auto_since<=0||prefs.auto_token<=0) {prefs.auto_since=now().saturating_sub(86400);prefs.auto_token=Self::new_token();Self::save(base,&prefs)?;}
         let auto=false;
         if env::var("WVR_SEND").as_deref()==Ok("1"){eprintln!("Ativação pelo terminal desabilitada nesta versão; verifique o histórico pelo painel.");}
         let ledger_lock=Arc::new(Mutex::new(()));
@@ -114,7 +114,7 @@ impl Control {
         let mut s=self.state.lock().unwrap();
         ensure!(!auto||(ready&&!s.prefs.group.is_empty()&&s.checked),"Conecte, selecione um grupo e verifique o histórico antes de ativar");
         let mut prefs=s.prefs.clone();
-        if prefs.auto!=auto {prefs.auto_since=if auto{now()}else{0};prefs.auto_token=if auto{Self::new_token()}else{0};}
+        if prefs.auto!=auto {prefs.auto_since=if auto{now().saturating_sub(86400)}else{0};prefs.auto_token=if auto{Self::new_token()}else{0};}
         prefs.auto=auto;Self::save(&self.base,&prefs)?;s.prefs=prefs;
         if s.auto!=auto {s.auto=auto;s.active_since=s.prefs.auto_since;s.generation=s.generation.wrapping_add(1);}
         Ok(())

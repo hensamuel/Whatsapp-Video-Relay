@@ -88,6 +88,14 @@ impl Panel {
         let client=self.client.lock().unwrap().clone();
         let authorization=client.filter(|_|auto&&epoch!=0).map(|client|super::cache::Auto{control:&self.control,client,tx:&self.tx,generation,epoch});
         if auto&&authorization.is_none(){return Ok(0)}
+        if let Some(a)=authorization.as_ref(){
+            let prefs=self.control.display().0;
+            // Reconcile pending recent posts even when history arrived before
+            // activation. Explicitly dismissed and uncertain items are excluded.
+            if let Some(token)=a.control.capture_token(a.generation,super::now()){
+                super::cache::reopen_recent(&ledger,token,prefs.auto_since.max(super::now()-86400))?;
+            }
+        }
         super::cache::reconcile(&ledger,&group,authorization)
     }
     async fn request_history(&self,automatic:bool,full:bool)->anyhow::Result<Value>{
@@ -226,7 +234,7 @@ impl Panel {
                 if !meta.is_file()||meta.len()>32{continue}
                 let Ok(state)=std::fs::read_to_string(e.path()) else {continue};
                 let state=match state.as_str(){
-                    "queued"=>"pending","downloading"=>"downloading","sending"=>"sending","sent"=>"sent","manual"=>"manual","failed"=>"failed","uncertain"=>"uncertain","review"=>"review","invalidated"=>"skipped",_=>"review"
+                    "queued"=>"pending","downloading"=>"downloading","sending"=>"sending","sent"=>"sent","manual"=>"manual","failed"=>"failed","uncertain"=>"uncertain","review"=>"review","invalidated"=>"skipped","image"=>"image",_=>"review"
                 };
                 *counts.entry(state.into()).or_default()+=1;
                 recent.push((meta.modified().ok(),name,state));

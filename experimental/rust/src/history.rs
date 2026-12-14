@@ -45,7 +45,7 @@ fn merge(ledger:&Ledger,id:&str,status:&str,url:Option<&str>,error:&str,ts:Optio
     let old=match fs::read_to_string(ledger.path(id)){
         Ok(s)=>s,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>String::new(),Err(e)=>return Err(e.into())
     };
-    let final_old=matches!(old.as_str(),"sent"|"manual"|"invalidated");
+    let final_old=matches!(old.as_str(),"sent"|"manual"|"invalidated"|"image");
     let next=if final_old{old.as_str()}else if matches!(status,"sent"|"manual"|"invalidated"){status}
         else if old.is_empty(){status}else if old=="uncertain"||old=="sending"{"uncertain"}else if status=="uncertain"{"uncertain"}else{old.as_str()};
     if next!=old{ledger.write(id,next)?;}

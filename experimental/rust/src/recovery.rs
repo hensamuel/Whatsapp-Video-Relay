@@ -1,4 +1,4 @@
-use super::{Ledger,hash,now,single_link,wa,MessageField,Jid,MessageExt};
+use super::{Ledger,hash,now,single_link,wa,MessageField,Jid};
 use anyhow::{Result,ensure,Context};
 use serde::{Serialize,Deserialize};
 use std::{fs,path::Path};
