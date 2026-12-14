@@ -44,9 +44,10 @@ fn insert(db:&mut SqliteConnection,group:&str,id:&str,sender:&str,own:bool,ts:i6
     let invalidates=base.protocol_message.as_option().filter(|p|matches!(p.r#type,Some(wa::message::protocol_message::Type::REVOKE|wa::message::protocol_message::Type::MESSAGE_EDIT))).and_then(|p|p.key.as_option()).filter(|k|k.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group)).and_then(|k|k.id.as_deref()).filter(|id|valid_id(id)).unwrap_or("");
     let relevant=!reply.is_empty()||!invalidates.is_empty()||(!own&&body(msg).is_some_and(|t|!super::extract_links(t).is_empty()));
     let payload=msg.encode_to_vec();
-    // O mesmo ID pode aparecer com participante ausente no histórico. Não
-    // substituímos uma mensagem já recebida por uma cópia histórica.
-    sql_query("INSERT INTO inbox(id,sender,own,ts,epoch,generation,payload,reply_to,invalidates,anchor_ok,relevant) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id,sender,own) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation WHERE inbox.processed=0 AND inbox.epoch=0 AND excluded.epoch<0")
+    // A entrega direta autorizada pode completar uma cópia histórica.
+    // Uma cópia histórica jamais substitui a entrega direta, e a mesma
+    // entrega não reabre registros já processados.
+    sql_query("INSERT INTO inbox(id,sender,own,ts,epoch,generation,payload,reply_to,invalidates,anchor_ok,relevant) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id,sender,own) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation,ts=excluded.ts,payload=excluded.payload,reply_to=excluded.reply_to,invalidates=excluded.invalidates,anchor_ok=excluded.anchor_ok,relevant=excluded.relevant,processed=0 WHERE inbox.epoch=0 AND excluded.epoch<0")
         .bind::<Text,_>(id).bind::<Text,_>(sender).bind::<BigInt,_>(if own{1i64}else{0i64}).bind::<BigInt,_>(ts)
         .bind::<BigInt,_>(epoch).bind::<BigInt,_>(generation as i64).bind::<Binary,_>(&payload)
         .bind::<Text,_>(reply).bind::<Text,_>(invalidates).bind::<BigInt,_>(if base.protocol_message.as_option().is_none(){1i64}else{0i64}).bind::<BigInt,_>(if relevant{1i64}else{0i64}).execute(db)?;
@@ -177,7 +178,9 @@ pub fn reconcile(ledger:&Arc<Ledger>,group:&str,auto:Option<Auto<'_>>)->Result<u
                         if !blocked(&mut db,&row.id)?{
                             if let Some(quote)=context(&row,&msg){
                                 if let Ok(permit)=a.tx.try_reserve(){
-                                    if ledger.reserve(&row.id){
+                                    // Só uma entrega direta da autorização atual pode promover
+                                    // um registro histórico em revisão. Estados finais/incertos não mudam.
+                                    if ledger.reserve(&row.id)||ledger.transition(&row.id,"review","queued"){
                                         if let Err(e)=ledger.metadata(&row.id,link,""){let _=ledger.transition(&row.id,"queued","review");return Err(e)}
                                         let target:Jid=group.parse().map_err(|_|anyhow::anyhow!("Grupo inválido"))?;
                                         permit.send(Job{id:row.id.clone(),link:link.clone(),client:a.client.clone(),target,quote,ledger:ledger.clone(),generation:a.generation,epoch:a.epoch});
@@ -219,6 +222,24 @@ pub fn oldest(ledger:&Ledger,group:&str)->Result<Option<super::recovery::Anchor>
 mod tests{
     use super::*;
     fn msg(text:&str)->wa::Message{let mut m=wa::Message::default();m.conversation=Some(text.into());m}
+    #[test]fn direct_delivery_supersedes_history_once(){
+        let d=tempfile::tempdir().unwrap();
+        let l=Arc::new(Ledger{dir:d.path().into(),lock:Arc::new(std::sync::Mutex::new(()))});
+        let group="123@g.us";let m=msg("https://fb.watch/a");let mut db=open(&l).unwrap();
+        insert(&mut db,group,"ABC","999@lid",false,1,0,0,&m).unwrap();drop(db);
+        reconcile(&l,group,None).unwrap();
+        assert_eq!(stats(&l).unwrap(),(1,0));
+        let mut db=open(&l).unwrap();
+        insert(&mut db,group,"ABC","999@lid",false,1,-123,2,&m).unwrap();
+        assert_eq!(original(&mut db,"ABC").unwrap().unwrap().epoch,-123);
+        insert(&mut db,group,"ABC","999@lid",false,1,0,0,&m).unwrap();
+        assert_eq!(original(&mut db,"ABC").unwrap().unwrap().epoch,-123);
+        drop(db);assert_eq!(stats(&l).unwrap(),(1,1));
+        reconcile(&l,group,None).unwrap();
+        let mut db=open(&l).unwrap();
+        insert(&mut db,group,"ABC","999@lid",false,1,-123,2,&m).unwrap();drop(db);
+        assert_eq!(stats(&l).unwrap(),(1,0));
+    }
     #[test]fn durable_replay_and_duplicate_guard(){
         let d=tempfile::tempdir().unwrap();let l=Arc::new(Ledger{dir:d.path().into(),lock:Arc::new(std::sync::Mutex::new(()))});
         let group="123@g.us";let mut db=open(&l).unwrap();
