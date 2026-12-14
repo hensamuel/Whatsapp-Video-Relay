@@ -13,7 +13,6 @@ use tokio::sync::mpsc;
 use url::Url;
 use whatsapp_rust::{download::MediaType, prelude::*};
 
-fn live_eligible(offline:bool,epoch:i64,ts:i64)->bool{!offline&&epoch!=0&&ts>epoch}
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
 fn hash(id: &str) -> String { format!("{:x}", Sha256::digest(id.as_bytes())) }
 fn extract_links(text: &str) -> Vec<String> {
@@ -145,6 +144,11 @@ async fn main() -> Result<()> {
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(base.join("lock"))?;
     FileExt::try_lock_exclusive(&lock).context("Instância Rust já em execução")?;
     let control=Arc::new(control::Control::open(&base)?);
+    // Importar antes de iniciar o transporte evita perder a primeira entrega.
+    if !control.snapshot().0.is_empty(){
+        if let Err(e)=control.check_history(){eprintln!("[Histórico] Verificação inicial falhou; envio permanece bloqueado: {e}");}
+        control.restore()?;
+    }
     let script = fs::canonicalize(env::var_os("WVR_MEDIA_SCRIPT").map(PathBuf::from).unwrap_or_else(||PathBuf::from("../shared/media.sh")))?;
     let (tx,rx) = mpsc::channel::<Job>(32);
     let connected = Arc::new(AtomicI64::new(0));
@@ -152,7 +156,7 @@ async fn main() -> Result<()> {
     let panel_task = panel.clone().start().await?;
     let sync_task=tokio::spawn(panel.clone().automatic_history());
     let store = SqliteStore::open(base.join("session.sqlite").to_str().context("Caminho inválido")?).await?;
-    let capture=cache::Capture{control:control.clone(),connected:connected.clone()};
+    let capture=cache::Capture{control:control.clone()};
     let bot = Bot::builder().with_backend(store)
         .with_inbound_durability_hook(capture.clone())
         .with_history_sync_capture_hook(capture)
@@ -236,7 +240,6 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn offline_never_auto_sends(){assert!(!live_eligible(true,10,20));assert!(!live_eligible(false,0,20));assert!(!live_eligible(false,10,10));assert!(live_eligible(false,10,11));}
     #[test] fn links() {
         assert_eq!(single_link("https://fb.watch/a").as_deref(),Some("https://fb.watch/a"));
         assert!(single_link("https://instagram.com.evil/a").is_none());

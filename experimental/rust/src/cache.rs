@@ -1,13 +1,13 @@
 //! Caixa de entrada durável do grupo selecionado. O ledger anterior continua
 //! sendo a autoridade sobre envios; o cache guarda a mensagem para reprocessar.
-use super::{Arc,AtomicI64,Ordering,Ledger,Job,Client,Jid,wa,MessageField,MessageExt,control::Control};
+use super::{Arc,Ledger,Job,Client,Jid,wa,MessageField,MessageExt,control::Control};
 use anyhow::{Result,ensure,Context};
 use diesel::{Connection,RunQueryDsl,SqliteConnection,sql_query,sql_types::{Text,BigInt,Binary}};
 use whatsapp_rust::{InboundDurabilityHook,HistorySyncCaptureHook,HookResult,async_trait,prelude::InboundMessage,protobuf::Message as ProtoMessage};
 use tokio::sync::mpsc;
 
 #[derive(Clone)]
-pub struct Capture {pub control:Arc<Control>,pub connected:Arc<AtomicI64>}
+pub struct Capture {pub control:Arc<Control>}
 #[derive(diesel::QueryableByName)]
 struct Row {
     #[diesel(sql_type=BigInt)] seq:i64,
@@ -16,7 +16,6 @@ struct Row {
     #[diesel(sql_type=BigInt)] own:i64,
     #[diesel(sql_type=BigInt)] ts:i64,
     #[diesel(sql_type=BigInt)] epoch:i64,
-    #[diesel(sql_type=BigInt)] generation:i64,
     #[diesel(sql_type=Binary)] payload:Vec<u8>,
 }
 #[derive(diesel::QueryableByName)]
@@ -40,7 +39,6 @@ pub fn body(msg:&wa::Message)->Option<&str>{
 }
 fn insert(db:&mut SqliteConnection,group:&str,id:&str,sender:&str,own:bool,ts:i64,epoch:i64,generation:u64,msg:&wa::Message)->Result<()>{
     if !valid_id(id){return Ok(())}
-    let epoch=if count(db,"SELECT count(*) AS n FROM inbox WHERE id=? AND own=0",id)?>0{0}else{epoch};
     let base=msg.get_base_message();
     let reply=if own{super::history::video_reply(msg).filter(|c|c.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group)).and_then(|c|c.stanza_id.as_deref()).filter(|id|valid_id(id)).unwrap_or("")}else{""};
     let invalidates=base.protocol_message.as_option().filter(|p|matches!(p.r#type,Some(wa::message::protocol_message::Type::REVOKE|wa::message::protocol_message::Type::MESSAGE_EDIT))).and_then(|p|p.key.as_option()).filter(|k|k.remote_jid.as_deref().is_none_or(|j|j.is_empty()||j==group)).and_then(|k|k.id.as_deref()).filter(|id|valid_id(id)).unwrap_or("");
@@ -48,7 +46,7 @@ fn insert(db:&mut SqliteConnection,group:&str,id:&str,sender:&str,own:bool,ts:i6
     let payload=msg.encode_to_vec();
     // O mesmo ID pode aparecer com participante ausente no histórico. Não
     // substituímos uma mensagem já recebida por uma cópia histórica.
-    sql_query("INSERT OR IGNORE INTO inbox(id,sender,own,ts,epoch,generation,payload,reply_to,invalidates,anchor_ok,relevant) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+    sql_query("INSERT INTO inbox(id,sender,own,ts,epoch,generation,payload,reply_to,invalidates,anchor_ok,relevant) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id,sender,own) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation WHERE inbox.processed=0 AND inbox.epoch=0 AND excluded.epoch<0")
         .bind::<Text,_>(id).bind::<Text,_>(sender).bind::<BigInt,_>(if own{1i64}else{0i64}).bind::<BigInt,_>(ts)
         .bind::<BigInt,_>(epoch).bind::<BigInt,_>(generation as i64).bind::<Binary,_>(&payload)
         .bind::<Text,_>(reply).bind::<Text,_>(invalidates).bind::<BigInt,_>(if base.protocol_message.as_option().is_none(){1i64}else{0i64}).bind::<BigInt,_>(if relevant{1i64}else{0i64}).execute(db)?;
@@ -72,7 +70,6 @@ impl InboundDurabilityHook for Capture {
     async fn on_messages(&self,_:Arc<Client>,batch:&[InboundMessage])->HookResult<()>{
         let (group,auto,generation,ledger)=self.control.snapshot();
         if group.is_empty(){return Ok(())}
-        let epoch=self.connected.load(Ordering::Acquire);
         let selected=batch.iter().filter(|m|m.info.source.is_group&&m.info.source.chat.to_string()==group).cloned().collect::<Vec<_>>();
         if selected.is_empty(){return Ok(())}
         let control=self.control.clone();
@@ -81,8 +78,8 @@ impl InboundDurabilityHook for Capture {
             db.transaction::<_,anyhow::Error,_>(|db|{
                 for m in selected{
                     let ts=m.info.timestamp.as_secs();
-                    let eligible=auto&&super::live_eligible(m.info.is_offline,epoch,ts)&&control.accepts(generation,ts);
-                    insert(db,&group,m.info.id.as_str(),&m.info.source.sender.to_string(),m.info.source.is_from_me,ts,if eligible{epoch}else{0},generation,&m.message)?;
+                    let token=if auto{control.capture_token(generation,ts).unwrap_or(0)}else{0};
+                    insert(db,&group,m.info.id.as_str(),&m.info.source.sender.to_string(),m.info.source.is_from_me,ts,token,generation,&m.message)?;
                 }
                 Ok(())
             })
@@ -119,7 +116,7 @@ fn blocked(db:&mut SqliteConnection,id:&str)->Result<bool>{
         count(db,"SELECT count(DISTINCT sender) AS n FROM inbox WHERE id=? AND own=0 AND sender<>''",id)?>1)
 }
 fn original(db:&mut SqliteConnection,id:&str)->Result<Option<Row>>{
-    Ok(sql_query("SELECT seq,id,sender,own,ts,epoch,generation,payload FROM inbox WHERE id=? AND own=0 ORDER BY (sender<>'') DESC, epoch DESC, seq DESC LIMIT 1").bind::<Text,_>(id).load::<Row>(db)?.pop())
+    Ok(sql_query("SELECT seq,id,sender,own,ts,epoch,payload FROM inbox WHERE id=? AND own=0 ORDER BY (sender<>'') DESC, epoch DESC, seq DESC LIMIT 1").bind::<Text,_>(id).load::<Row>(db)?.pop())
 }
 fn context(row:&Row,msg:&wa::Message)->Option<wa::ContextInfo>{
     if !valid_sender(&row.sender){return None}
@@ -151,7 +148,7 @@ pub fn reconcile(ledger:&Arc<Ledger>,group:&str,auto:Option<Auto<'_>>)->Result<u
     let mut db=open(ledger)?;
     let mut total=0;
     loop{
-        let rows=sql_query("SELECT seq,id,sender,own,ts,epoch,generation,payload FROM inbox WHERE processed=0 ORDER BY (reply_to<>'' OR invalidates<>'') DESC,own DESC,seq LIMIT 32").load::<Row>(&mut db)?;
+        let rows=sql_query("SELECT seq,id,sender,own,ts,epoch,payload FROM inbox WHERE processed=0 ORDER BY (reply_to<>'' OR invalidates<>'') DESC,own DESC,seq LIMIT 32").load::<Row>(&mut db)?;
         if rows.is_empty(){break}
         for row in rows{
             let msg=decode(&row)?;
@@ -176,7 +173,7 @@ pub fn reconcile(ledger:&Arc<Ledger>,group:&str,auto:Option<Auto<'_>>)->Result<u
                 }else if let Some(link)=links.first().filter(|l|l.len()<=4096){
                     if valid_sender(&row.sender){super::recovery::save_quote(ledger,&row.id,&row.sender,text,link)?;}
                     let mut queued=false;
-                    if let Some(a)=auto.as_ref().filter(|a|a.epoch!=0&&row.epoch==a.epoch&&row.generation==a.generation as i64&&a.control.accepts(a.generation,row.ts)){
+                    if let Some(a)=auto.as_ref().filter(|a|a.epoch!=0&&row.epoch<0&&a.control.capture_token(a.generation,row.ts)==Some(row.epoch)){
                         if !blocked(&mut db,&row.id)?{
                             if let Some(quote)=context(&row,&msg){
                                 if let Ok(permit)=a.tx.try_reserve(){

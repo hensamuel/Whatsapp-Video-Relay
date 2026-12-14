@@ -63,7 +63,6 @@ impl Panel {
         }
     }
     pub async fn automatic_history(self){
-        tokio::time::sleep(Duration::from_secs(15)).await;
         loop{
             let panel=self.clone();
             match tokio::task::spawn_blocking(move||{
@@ -71,7 +70,10 @@ impl Panel {
                 if !group.is_empty()&&!auto&&panel.control.history_status()["checked"]!=true {
                     panel.control.check_history()?;
                 }
-                panel.control.restore(panel.connected.load(Ordering::Acquire)!=0)?;
+                panel.control.restore()?;
+                // A fila autorizada não vira revisão só porque o transporte
+                // ainda está conectando ou sofreu uma queda temporária.
+                if panel.control.snapshot().1&&panel.connected.load(Ordering::Acquire)==0{return Ok(0)}
                 panel.reconcile()
             }).await{
                 Ok(Ok(_))=>{},Ok(Err(e))=>eprintln!("[Cache] Falha na reconciliação: {e}"),Err(e)=>eprintln!("[Cache] Tarefa interrompida: {e}")
@@ -85,6 +87,7 @@ impl Panel {
         let epoch=self.connected.load(Ordering::Acquire);
         let client=self.client.lock().unwrap().clone();
         let authorization=client.filter(|_|auto&&epoch!=0).map(|client|super::cache::Auto{control:&self.control,client,tx:&self.tx,generation,epoch});
+        if auto&&authorization.is_none(){return Ok(0)}
         super::cache::reconcile(&ledger,&group,authorization)
     }
     async fn request_history(&self,automatic:bool,full:bool)->anyhow::Result<Value>{
